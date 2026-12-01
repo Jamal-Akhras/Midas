@@ -12,16 +12,24 @@ from sqlalchemy import select
 from midas.config import settings
 from midas.models import AuditEvent, CostEvent
 from midas.providers import anthropic_provider, openai_provider
-from midas.providers.base import ModelResponse, gateway_cost
+from midas.providers.base import GATEWAY_COST_HEADER, ModelResponse, gateway_cost
 from midas.providers.router import ModelRouter
 from tests.conftest import FakeProvider
 
 
+def test_gateway_cost_header_is_the_name_fennas_sends():
+    # The wire name is the contract with the gateway: Fennas 0.1.0 sends
+    # X-Fennas-Cost. A wrong name fails silently (no cost is ever recorded).
+    assert GATEWAY_COST_HEADER == "X-Fennas-Cost"
+    assert gateway_cost({"X-Fennas-Cost": "0.00036 USD"}) == pytest.approx(0.00036)
+    assert gateway_cost(httpx.Headers({"x-fennas-cost": "0.00036 USD"})) == pytest.approx(0.00036)
+
+
 def test_gateway_cost_header_parsing():
-    assert gateway_cost({"X-Tollgate-Cost": "0.0412 USD"}) == pytest.approx(0.0412)
-    assert gateway_cost(httpx.Headers({"x-tollgate-cost": "1.5 USD"})) == pytest.approx(1.5)
+    assert gateway_cost({GATEWAY_COST_HEADER: "0.0412 USD"}) == pytest.approx(0.0412)
+    assert gateway_cost(httpx.Headers({GATEWAY_COST_HEADER.lower(): "1.5 USD"})) == pytest.approx(1.5)
     assert gateway_cost({}) is None
-    assert gateway_cost({"X-Tollgate-Cost": "free"}) is None
+    assert gateway_cost({GATEWAY_COST_HEADER: "free"}) is None
     assert gateway_cost(None) is None
 
 
@@ -42,12 +50,12 @@ def _capture(monkeypatch, module, body: dict, headers: dict | None = None) -> di
 
 def test_openai_provider_uses_the_configured_base_url_and_records_gateway_cost(monkeypatch):
     monkeypatch.setattr(settings, "openai_base_url", "http://127.0.0.1:8080/v1/")
-    monkeypatch.setattr(settings, "openai_api_key", "tg_tenant_key")
+    monkeypatch.setattr(settings, "openai_api_key", "fen_tenant_key")
     body = {
         "choices": [{"message": {"content": json.dumps({"answer": "yes"})}}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
     }
-    seen = _capture(monkeypatch, openai_provider, body, {"X-Tollgate-Cost": "0.0007 USD"})
+    seen = _capture(monkeypatch, openai_provider, body, {GATEWAY_COST_HEADER: "0.0007 USD"})
     resp = openai_provider.OpenAIProvider().complete(
         model="gpt-4o-mini", system_prompt="s", messages=[{"role": "user", "content": "u"}]
     )
@@ -58,7 +66,7 @@ def test_openai_provider_uses_the_configured_base_url_and_records_gateway_cost(m
 
 def test_anthropic_provider_uses_the_configured_base_url(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_base_url", "http://127.0.0.1:8080/anthropic")
-    monkeypatch.setattr(settings, "anthropic_api_key", "tg_tenant_key")
+    monkeypatch.setattr(settings, "anthropic_api_key", "fen_tenant_key")
     body = {
         "content": [{"type": "text", "text": "ok"}],
         "usage": {"input_tokens": 3, "output_tokens": 1},

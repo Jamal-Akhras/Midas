@@ -34,7 +34,7 @@ class ModelResponse:
     tokens_out: int = 0
     latency_ms: int = 0
     # What an LLM gateway in front of the vendor charged for the call (the
-    # X-Tollgate-Cost header), when one is configured. A second, independent
+    # X-Fennas-Cost header), when one is configured. A second, independent
     # ledger next to the router's own price-table estimate.
     gateway_cost_usd: float | None = None
 
@@ -67,7 +67,7 @@ class ProviderError(Exception):
     """Raised by providers on API failure; triggers router fallback."""
 
 
-GATEWAY_COST_HEADER = "X-Tollgate-Cost"
+GATEWAY_COST_HEADER = "X-Fennas-Cost"
 
 
 def gateway_cost(headers: Any) -> float | None:

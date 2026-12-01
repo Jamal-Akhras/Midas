@@ -18,7 +18,7 @@ from midas.providers.base import (
 
 def _url() -> str:
     """Chat Completions endpoint under OPENAI_BASE_URL (the vendor by default;
-    an OpenAI-format gateway such as Tollgate when configured)."""
+    an OpenAI-format gateway such as Fennas when configured)."""
     return settings.openai_base_url.rstrip("/") + "/chat/completions"
 
 

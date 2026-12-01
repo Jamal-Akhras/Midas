@@ -19,7 +19,7 @@ from midas.providers.base import (
 
 def _url() -> str:
     """Messages endpoint under ANTHROPIC_BASE_URL (the vendor by default; a
-    gateway such as Tollgate serves it under /anthropic)."""
+    gateway such as Fennas serves it under /anthropic)."""
     return settings.anthropic_base_url.rstrip("/") + "/v1/messages"
 
 
