@@ -136,7 +136,15 @@ def loss_limits_breached(db: Session, account_equity: float) -> str | None:
     now = utcnow()
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = day_start - timedelta(days=day_start.weekday())
-    outcomes = list(db.scalars(select(TradeOutcome)))
+    # the realized floor guards the swing book; a core rebalance exit realises
+    # months of drift at once and is covered by the marked-equity check above
+    outcomes = list(
+        db.scalars(
+            select(TradeOutcome)
+            .join(Position, Position.id == TradeOutcome.position_id)
+            .where(Position.book == SWING_BOOK)
+        )
+    )
     day_pnl = sum(o.pnl_usd for o in outcomes if aware(o.created_at) >= day_start)
     week_pnl = sum(o.pnl_usd for o in outcomes if aware(o.created_at) >= week_start)
     if account_equity <= 0:

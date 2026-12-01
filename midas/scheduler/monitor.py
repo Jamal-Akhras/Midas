@@ -857,6 +857,8 @@ def run_post_mortems(
             thesis = db.get(TradeThesis, outcome.thesis_id)
             if position is None or thesis is None:
                 continue  # orphaned outcome: nothing to learn from
+            if position.book != SWING_BOOK:
+                continue  # a core rebalance exit has no thesis, stop or entry to review
             run = PipelineRun(
                 kind=RunKind.post_mortem, ticker=position.ticker, position_id=position.id
             )
@@ -1059,7 +1061,12 @@ def recent_lessons(db: Session, limit: int = 5) -> list[str]:
 
     arts = db.scalars(
         select(ResearchArtifact)
-        .where(ResearchArtifact.artifact_type == ArtifactType.post_mortem)
+        .join(PipelineRun, PipelineRun.id == ResearchArtifact.run_id)
+        .join(Position, Position.id == PipelineRun.position_id)
+        .where(
+            ResearchArtifact.artifact_type == ArtifactType.post_mortem,
+            Position.book == SWING_BOOK,  # a core exit teaches the committee nothing
+        )
         .order_by(ResearchArtifact.created_at.desc())
         .limit(limit * 4)
     ).all()
