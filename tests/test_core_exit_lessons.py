@@ -50,7 +50,10 @@ def test_a_core_exit_gets_no_postmortem(factory, demo_router):
     assert monitor.run_post_mortems(factory, demo_router, [oid]) == []
     with factory() as db:
         assert _postmortem_artifacts(db) == []
-        assert db.scalars(select(PipelineRun).where(PipelineRun.kind == RunKind.post_mortem)).all() == []
+        assert (
+            db.scalars(select(PipelineRun).where(PipelineRun.kind == RunKind.post_mortem)).all()
+            == []
+        )
         assert db.get(TradeOutcome, oid) is not None  # still in the ledger
 
 
@@ -60,9 +63,7 @@ def test_a_core_postmortem_already_in_the_database_is_not_fed(factory):
         _make_core(db, core_outcome)
         swing_outcome = _closed_trade(db, "DUNE")
         for outcome, lesson in ((core_outcome, "core lesson"), (swing_outcome, "swing lesson")):
-            run = PipelineRun(
-                kind=RunKind.post_mortem, ticker="X", position_id=outcome.position_id
-            )
+            run = PipelineRun(kind=RunKind.post_mortem, ticker="X", position_id=outcome.position_id)
             db.add(run)
             db.flush()
             db.add(

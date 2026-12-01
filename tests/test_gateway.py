@@ -27,7 +27,9 @@ def test_gateway_cost_header_is_the_name_fennas_sends():
 
 def test_gateway_cost_header_parsing():
     assert gateway_cost({GATEWAY_COST_HEADER: "0.0412 USD"}) == pytest.approx(0.0412)
-    assert gateway_cost(httpx.Headers({GATEWAY_COST_HEADER.lower(): "1.5 USD"})) == pytest.approx(1.5)
+    assert gateway_cost(httpx.Headers({GATEWAY_COST_HEADER.lower(): "1.5 USD"})) == pytest.approx(
+        1.5
+    )
     assert gateway_cost({}) is None
     assert gateway_cost({GATEWAY_COST_HEADER: "free"}) is None
     assert gateway_cost(None) is None
