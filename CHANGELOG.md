@@ -189,6 +189,12 @@ not yet cut a release, so everything sits under Unreleased.
 ### Changed
 - The optional LLM gateway is now Fennas (renamed from Tollgate, 0.1.0): the
   cost ledger reads `X-Fennas-Cost`, and `docs/tollgate.md` is `docs/fennas.md`.
+- The core trend signal reads dividend-adjusted daily bars (Alpaca `adjustment=all`, 
+  yfinance `auto_adjust`), the basis its backtest averages; live had read split-only
+  bars, which sit higher for anything that pays a distribution. Stops, technicals,
+  the screen and the regime flag keep split-only bars. The plan and `core.planned`
+  record the source and adjustment. A fidelity fix, not a performance claim
+  (about +0.14% a year over 2005-2026, 90% interval -0.34% to +0.66%).
 - The event scan reads each item once. News and filings are fetched in code
   first; the analyst is shown only what no earlier scan has shown it, and
   is not called when nothing is new (`flags.skipped`). A flag for an event

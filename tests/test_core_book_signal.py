@@ -61,7 +61,7 @@ def test_session_in_progress_bar_does_not_decide_the_signal(db, monkeypatch):
     today = date.fromisoformat(core.today_et())
     completed = [100.0] * 19 + [95.0]  # 20-day average 99.75; last completed close 95
 
-    def gapped_open(ticker: str, days: int = 60) -> ToolResult:
+    def gapped_open(ticker: str, days: int = 60, adjustment: str = "split") -> ToolResult:
         return ToolResult(data=_bars([*completed, 110.0], today), source="test")
 
     monkeypatch.setattr(TOOLS["get_daily_bars"], "fn", gapped_open)
@@ -80,7 +80,7 @@ def test_bars_that_end_before_today_are_used_as_is(db, monkeypatch):
     today = date.fromisoformat(core.today_et())
     yesterday = today - timedelta(days=1)
 
-    def rising(ticker: str, days: int = 60) -> ToolResult:
+    def rising(ticker: str, days: int = 60, adjustment: str = "split") -> ToolResult:
         return ToolResult(data=_bars([100.0 + i for i in range(25)], yesterday), source="test")
 
     monkeypatch.setattr(TOOLS["get_daily_bars"], "fn", rising)

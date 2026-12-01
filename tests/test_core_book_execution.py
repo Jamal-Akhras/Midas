@@ -115,8 +115,8 @@ def test_duplicate_rows_are_summed_and_a_trend_exit_sells_all_of_them(db, monkey
 
     real_bars = market_data.get_daily_bars
 
-    def falling_bolt(ticker: str, days: int = 60):
-        result = real_bars(ticker, days)
+    def falling_bolt(ticker: str, days: int = 60, adjustment: str = "split"):
+        result = real_bars(ticker, days, adjustment)
         if ticker == "BOLT":
             for i, bar in enumerate(result.data):
                 bar["close"] = 100.0 - i
@@ -260,7 +260,7 @@ def test_nothing_to_do_and_l0_proposal_both_stamp_the_month(db, monkeypatch):
 
 
 def test_a_plan_that_cannot_be_built_leaves_the_month_due(db, monkeypatch):
-    def no_bars(ticker: str, days: int = 60):
+    def no_bars(ticker: str, days: int = 60, adjustment: str = "split"):
         raise ToolError("no bar data source available")
 
     monkeypatch.setattr(TOOLS["get_daily_bars"], "fn", no_bars)

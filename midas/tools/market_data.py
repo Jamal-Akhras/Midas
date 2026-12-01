@@ -185,7 +185,7 @@ def get_quote(ticker: str) -> ToolResult:
     raise ToolError(f"no market data source available for {ticker}")
 
 
-def _alpaca_bars(ticker: str, days: int) -> list[dict]:
+def _alpaca_bars(ticker: str, days: int, adjustment: str = "split") -> list[dict]:
     """The newest `days` daily bars from Alpaca, oldest first.
 
     Alpaca serves bars oldest-first from `start` and caps each page at
@@ -197,6 +197,10 @@ def _alpaca_bars(ticker: str, days: int) -> list[dict]:
     because the free plan serves the consolidated (sip) feed only for data
     older than 15 minutes; iex stays as the fallback (its volume undercounts
     30-50x).
+
+    `adjustment` is Alpaca's own parameter: "split" (the default, what stops
+    and technicals compare against traded prices) or "all" (splits and
+    dividends, the basis the core book's backtest uses).
     """
     from datetime import date, datetime, timedelta, timezone
 
@@ -210,7 +214,7 @@ def _alpaca_bars(ticker: str, days: int) -> list[dict]:
             params: dict[str, Any] = {
                 "timeframe": "1Day",
                 "limit": 10000,
-                "adjustment": "split",
+                "adjustment": adjustment,
                 "start": start,
                 "end": end,
                 "feed": feed,
@@ -248,21 +252,35 @@ def _alpaca_bars(ticker: str, days: int) -> list[dict]:
     return []
 
 
-def get_daily_bars(ticker: str, days: int = 60) -> ToolResult:
-    """Daily OHLCV bars, most recent last."""
+BAR_ADJUSTMENTS = ("split", "all")  # split-only (default) | splits and dividends
+
+
+def get_daily_bars(ticker: str, days: int = 60, adjustment: str = "split") -> ToolResult:
+    """Daily OHLCV bars, most recent last.
+
+    `adjustment` picks the price basis: "split" (default; what every caller
+    but the core signal reads, comparable with traded prices) or "all"
+    (splits and dividends). Every source returns the basis asked for, so an
+    outage of the first source cannot switch it; it is not offered to the
+    committee agents in the tool schema."""
     ticker = ticker.upper()
     days = min(int(days), 250)
+    if adjustment not in BAR_ADJUSTMENTS:
+        raise ToolError(f"unknown bar adjustment '{adjustment}'")
     if settings.effective_demo_mode:
         return ToolResult(data=demo_data.daily_bars(ticker, days), source="demo")
     if _alpaca_enabled():
         try:
-            return ToolResult(data=_alpaca_bars(ticker, days), source="alpaca")
+            return ToolResult(data=_alpaca_bars(ticker, days, adjustment), source="alpaca")
         except httpx.HTTPError as exc:
             logger.warning("alpaca bars failed for %s: %s", ticker, type(exc).__name__)
     yf = _yf()
     if yf is not None:
         try:
-            hist = yf.Ticker(ticker).history(period=f"{days}d")
+            # yfinance's auto_adjust=True folds in dividends and splits ("all");
+            # False leaves Close split-adjusted only ("split"). Say which, rather
+            # than lean on the library default.
+            hist = yf.Ticker(ticker).history(period=f"{days}d", auto_adjust=adjustment == "all")
             bars = [
                 {
                     "date": str(idx.date()),

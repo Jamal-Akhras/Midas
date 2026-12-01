@@ -1,9 +1,14 @@
 """The core book: a trend-filtered ETF allocation, rebalanced monthly.
 
-Rules (the same ones midas.research.strategies.tactical_sma backtests):
-each ticker in CORE_UNIVERSE gets an equal slice of CORE_ALLOCATION_PCT of
-equity while its close is above its CORE_TREND_WINDOW-day average, and sits
-in cash otherwise. A high-severity negative event flag on a ticker (see
+Rules (the same ones midas.research.strategies.tactical_sma backtests, on
+the same price basis): each ticker in CORE_UNIVERSE gets an equal slice of
+CORE_ALLOCATION_PCT of equity while its close is above its
+CORE_TREND_WINDOW-day average, and sits in cash otherwise. The backtest
+averages dividend-adjusted closes, so the live signal asks for the same
+(Alpaca adjustment "all", yfinance auto_adjust) and records the source and
+adjustment in the plan; every other reader of daily bars keeps the
+split-only bars it compares with traded prices. The sizing quote is a
+traded price either way. A high-severity negative event flag on a ticker (see
 midas.pipeline.events) zeroes its slice for that rebalance. With
 CORE_CASH_TICKER set, that cash is a T-bill ETF held in the same book:
 the backtest pays the T-bill rate on every off-trend slice, and a live
@@ -69,6 +74,7 @@ LAST_REBALANCE_KEY = "core_last_rebalance"
 ATTEMPTS_KEY = "core_rebalance_attempts"
 MAX_REBALANCE_ATTEMPTS = 3  # passes that may retry a rebalance whose orders raised
 MIN_TRADE_USD = 25.0
+SIGNAL_ADJUSTMENT = "all"  # splits and dividends: the basis the backtest averages
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,8 @@ class CorePlan:
     trend: dict[str, dict[str, Any]]
     orders: list[PlannedOrder] = field(default_factory=list)
     signal_date: str = ""  # date of the last COMPLETED bar the trend rule read
+    bars_adjustment: str = ""  # price basis the signal bars were requested on
+    bars_source: str = ""  # where they came from (alpaca, yfinance, ...), comma-joined
 
     def to_content(self) -> dict[str, Any]:
         content = asdict(self)
@@ -122,6 +130,8 @@ class CorePlan:
             trend=dict(content.get("trend", {})),
             orders=orders,
             signal_date=str(content.get("signal_date") or ""),
+            bars_adjustment=str(content.get("bars_adjustment") or ""),
+            bars_source=str(content.get("bars_source") or ""),
         )
 
 
@@ -339,10 +349,17 @@ def build_plan(db: Session, *, vetoes: Mapping[str, str] | None = None) -> CoreP
     closes: dict[str, list[float]] = {}
     prices: dict[str, float] = {}
     bar_dates: dict[str, str] = {}
+    sources: dict[str, str] = {}
     for ticker in universe:
         bars = execute(
-            "get_daily_bars", {"ticker": ticker, "days": settings.core_trend_window + 10}
+            "get_daily_bars",
+            {
+                "ticker": ticker,
+                "days": settings.core_trend_window + 10,
+                "adjustment": SIGNAL_ADJUSTMENT,
+            },
         )
+        sources[ticker] = str(bars.get("source", ""))
         data = completed_bars(bars["data"], today)
         series = [float(b["close"]) for b in data]
         if not series:
@@ -352,7 +369,9 @@ def build_plan(db: Session, *, vetoes: Mapping[str, str] | None = None) -> CoreP
         prices[ticker] = _live_price(execute, ticker, series[-1])  # sizing only
     targets, trend = trend_targets(closes, settings.core_trend_window)
     for ticker, bar_date in bar_dates.items():
-        trend.setdefault(ticker, {})["signal_date"] = bar_date
+        trend.setdefault(ticker, {}).update(
+            signal_date=bar_date, source=sources[ticker], adjustment=SIGNAL_ADJUSTMENT
+        )
     signal_date = max(bar_dates.values(), default="")
     applied = dict(vetoes) if vetoes is not None else active_vetoes(db, universe)
     for ticker, reason in applied.items():
@@ -395,6 +414,8 @@ def build_plan(db: Session, *, vetoes: Mapping[str, str] | None = None) -> CoreP
         trend=trend,
         orders=orders,
         signal_date=signal_date,
+        bars_adjustment=SIGNAL_ADJUSTMENT,
+        bars_source=",".join(sorted({v for v in sources.values() if v})),
     )
 
 
@@ -452,6 +473,8 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
             "orders": len(plan.orders),
             "vetoes": plan.vetoes,
             "signal_date": plan.signal_date,
+            "bars_adjustment": plan.bars_adjustment,
+            "bars_source": plan.bars_source,
         },
     )
     result: dict[str, Any] = {

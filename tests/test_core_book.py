@@ -228,8 +228,8 @@ def test_trend_break_sells_the_slice_and_the_outcome_stays_out_of_swing_stats(db
 
     real_bars = market_data.get_daily_bars
 
-    def falling_bolt(ticker: str, days: int = 60):
-        result = real_bars(ticker, days)
+    def falling_bolt(ticker: str, days: int = 60, adjustment: str = "split"):
+        result = real_bars(ticker, days, adjustment)
         if ticker == "BOLT":
             for i, bar in enumerate(result.data):  # monotonically falling closes
                 bar["close"] = 100.0 - i
@@ -292,8 +292,8 @@ def test_a_trend_break_moves_the_slice_into_the_sleeve_and_back(db, monkeypatch)
 
     real_bars = market_data.get_daily_bars
 
-    def falling_bolt(ticker: str, days: int = 60):
-        result = real_bars(ticker, days)
+    def falling_bolt(ticker: str, days: int = 60, adjustment: str = "split"):
+        result = real_bars(ticker, days, adjustment)
         if ticker == "BOLT":
             for i, bar in enumerate(result.data):
                 bar["close"] = 100.0 - i
@@ -336,10 +336,10 @@ def test_a_sleeve_with_no_price_leaves_the_share_in_cash(db, monkeypatch):
 
     real_bars = market_data.get_daily_bars
 
-    def no_sleeve_bars(ticker: str, days: int = 60):
+    def no_sleeve_bars(ticker: str, days: int = 60, adjustment: str = "split"):
         if ticker == "TBIL":
             raise ToolError("no bar data source available for TBIL")
-        result = real_bars(ticker, days)
+        result = real_bars(ticker, days, adjustment)
         if ticker == "BOLT":
             for i, bar in enumerate(result.data):
                 bar["close"] = 100.0 - i
