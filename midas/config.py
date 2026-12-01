@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     anthropic_api_key: str = Field("", repr=False)
     gemini_api_key: str = Field("", repr=False)
     # Base URLs: the vendors by default. Point them at an LLM gateway (see
-    # docs/tollgate.md) to put budgets and a tamper-evident audit trail in
+    # docs/fennas.md) to put budgets and a tamper-evident audit trail in
     # front of every call; the matching *_API_KEY then holds the gateway's
     # tenant key. Gemini has no gateway path and always goes direct.
     openai_base_url: str = "https://api.openai.com/v1"

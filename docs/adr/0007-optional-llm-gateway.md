@@ -2,6 +2,10 @@
 
 Date: 2026-11-08 · Status: Accepted
 
+Note (2026-12-01): the gateway, called Tollgate below, was renamed Fennas and
+released as 0.1.0; the cost header is now `X-Fennas-Cost`, and the doc is
+`docs/fennas.md`. The decision is unchanged.
+
 ## Context
 
 Midas caps spend and prices every call inside its own process. The July
@@ -26,7 +30,7 @@ Support an OpenAI- or Anthropic-format gateway without requiring one:
   wrong, and the trail says which call exposed it.
 - The demo path, the tests and CI never need a gateway or a network.
 
-`docs/tollgate.md` describes the tenant configuration.
+`docs/fennas.md` describes the tenant configuration.
 
 ## Consequences
 

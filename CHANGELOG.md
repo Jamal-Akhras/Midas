@@ -184,9 +184,11 @@ not yet cut a release, so everything sits under Unreleased.
   checks trade verdicts against the live quote and re-prompts once.
 - Optional LLM gateway support: `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`,
   the gateway's cost header stored beside the router's estimate, a
-  `cost.divergence` audit event when they disagree; `docs/tollgate.md`.
+  `cost.divergence` audit event when they disagree; `docs/fennas.md`.
 
 ### Changed
+- The optional LLM gateway is now Fennas (renamed from Tollgate, 0.1.0): the
+  cost ledger reads `X-Fennas-Cost`, and `docs/tollgate.md` is `docs/fennas.md`.
 - The event scan reads each item once. News and filings are fetched in code
   first; the analyst is shown only what no earlier scan has shown it, and
   is not called when nothing is new (`flags.skipped`). A flag for an event

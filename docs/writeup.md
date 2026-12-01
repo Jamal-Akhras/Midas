@@ -104,7 +104,7 @@ trade verdict with the live quote and re-prompts once with the problems.
 Both write to the audit trail, so the next review reads evidence instead of
 hoping.
 
-**Costs have a second ledger.** Behind Tollgate, the gateway I built for
+**Costs have a second ledger.** Behind Fennas, the gateway I built for
 this purpose, every call's charge comes back in a header and is stored
 beside the router's own estimate; a divergence event fires when they
 disagree. It would have caught the stale price table in a day.

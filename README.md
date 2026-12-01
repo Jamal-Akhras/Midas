@@ -86,7 +86,7 @@ pytest              # the whole suite runs offline in demo mode
 
 Add real keys in `.env` (see `.env.example`) to leave demo mode. Any one
 model key enables real AI; Alpaca/Finnhub/Brave keys enable real data.
-Optionally put [Tollgate](docs/tollgate.md) in front of the model calls.
+Optionally put [Fennas](docs/fennas.md) in front of the model calls.
 
 Every `midas ...` command also runs as `python -m midas ...`: the same CLI
 without the launcher binary pip writes into the Scripts folder, for a machine
@@ -314,7 +314,7 @@ midas/
   research/        backtester, strategies, intraday rules, walk-forward, report
   ui/              the Analyst Workstation (stdlib web server + single-file UI)
   cli.py           the operator console
-docs/              results.md (generated), writeup.md, tollgate.md, adr/
+docs/              results.md (generated), writeup.md, fennas.md, adr/
 tests/             offline tests (demo mode, in-memory SQLite, synthetic series)
 ```
 
