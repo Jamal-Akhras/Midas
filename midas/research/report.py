@@ -98,7 +98,10 @@ def catalogue(data: PriceData) -> list[Entry]:
     gtaa = ("SPY", "EFA", "IEF", "VNQ", "DBC")
     if data.has(*gtaa):
         out.append(
-            Entry("GTAA-5 (Faber, 10m SMA, equal weight)", sim(strategies.tactical_sma(data, gtaa)))
+            Entry(
+                "GTAA-5 (Faber, 10m SMA, equal weight)",
+                sim(strategies.tactical_sma(data, gtaa, band_pct=0.0)),  # the textbook rule
+            )
         )
         out.append(
             Entry(

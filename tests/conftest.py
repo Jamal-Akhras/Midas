@@ -121,6 +121,7 @@ def _pin_market_state(monkeypatch):
     # sleeve, a binary regime block and a swing trial; six tests written
     # against the defaults failed on the operator's machine the day after
     monkeypatch.setattr(_config.settings, "core_allocation_pct", 60.0)
+    monkeypatch.setattr(_config.settings, "core_trend_band_pct", 1.0)
     monkeypatch.setattr(_config.settings, "core_cash_ticker", "")
     monkeypatch.setattr(_config.settings, "regime_throttle", 0.5)
     monkeypatch.setattr(_config.settings, "swing_trial_trades", 0)

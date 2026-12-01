@@ -7,6 +7,13 @@ not yet cut a release, so everything sits under Unreleased.
 ## [Unreleased]
 
 ### Added
+- `CORE_TREND_BAND_PCT` (default 1): a hysteresis band around the core trend
+  average. A slice not held is entered only above average x (1 + b), a held
+  slice is left only below average x (1 - b), and in between it keeps its
+  state; live and the backtest share `strategy.trend.trend_state`. Over
+  2005-2026 it cut slice switches by about 30% (185 to 130) with no
+  detectable change in return or drawdown. It is in the strategy
+  fingerprint, so deploying it restarts the L2 evidence clock.
 - `midas.research.text` and `midas research tone-study`: word-list tone for
   earnings calls, a point-in-time rank, and the study that tests it against
   the weeks after with the earnings-day reaction as a control and a shuffled

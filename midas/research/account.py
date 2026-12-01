@@ -21,6 +21,7 @@ from typing import Any
 
 import pandas as pd
 
+from midas.config import DEFAULT_CORE_TREND_BAND_PCT
 from midas.research import strategies
 from midas.research.data import PriceData
 from midas.research.metrics import cagr, calendar_year_returns, max_drawdown
@@ -83,6 +84,7 @@ class AccountConfig:
     core_universe: tuple[str, ...] = ("SPY", "QQQ", "EFA", "GLD", "IEF")
     core_allocation_pct: float = 85.0
     core_trend_window: int = 200
+    core_trend_band_pct: float = DEFAULT_CORE_TREND_BAND_PCT
     cash_sleeve: bool = True  # CORE_CASH_TICKER set: the off-trend share earns T-bills
     swing_budget_pct: float | None = None  # None: what the core allocation leaves
     swing: SwingRules = field(default_factory=SwingRules)
@@ -100,7 +102,12 @@ def core_returns(data: PriceData, cfg: AccountConfig) -> pd.Series:
     swing book's cash."""
     universe = list(cfg.core_universe)
     share = cfg.core_allocation_pct / 100.0
-    weights = strategies.tactical_sma(data, universe, window=cfg.core_trend_window) * share
+    weights = (
+        strategies.tactical_sma(
+            data, universe, window=cfg.core_trend_window, band_pct=cfg.core_trend_band_pct
+        )
+        * share
+    )
     rets = data.returns[universe]
     if cfg.cash_sleeve:
         weights = weights.assign(**{SLEEVE: share - weights.sum(axis=1)})

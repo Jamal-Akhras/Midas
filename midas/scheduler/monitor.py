@@ -1673,6 +1673,7 @@ def _strategy_fingerprint() -> str:
             "core_universe",
             "core_allocation_pct",
             "core_trend_window",
+            "core_trend_band_pct",
             "core_veto_days",
             "core_cash_ticker",
             "swing_trial_trades",

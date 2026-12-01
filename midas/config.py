@@ -23,6 +23,10 @@ L3_BAR = {
     "max_drawdown_pct": 15.0,
 }
 
+# Hysteresis around the core trend average, in percent. The backtest
+# (midas.research.strategies.tactical_sma) defaults to the same number.
+DEFAULT_CORE_TREND_BAND_PCT = 1.0
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", validate_assignment=True)
@@ -125,6 +129,12 @@ class Settings(BaseSettings):
     core_universe: str = "SPY,QQQ,EFA,GLD,IEF"
     core_allocation_pct: float = 60.0  # share of equity the core book may hold
     core_trend_window: int = 200  # days; a slice is held only above this average
+    # Hysteresis: a slice not held is entered only above the average plus
+    # this percent, a held slice is left only below the average minus it, and
+    # in between it keeps its state. 0 is the bare close > average rule. A
+    # whipsaw filter (2005-2026: about 30% fewer slice switches, no
+    # detectable change in return or drawdown), not a return claim.
+    core_trend_band_pct: float = DEFAULT_CORE_TREND_BAND_PCT
     core_veto_days: int = 30  # a high-severity negative flag vetoes a slice this long
     # Where the off-trend share of the allocation waits (a T-bill ETF such
     # as SGOV). The backtest pays the T-bill rate on every slice that is
@@ -547,6 +557,12 @@ EDITABLE_SETTINGS: dict[str, dict] = {
     "CORE_TREND_WINDOW": {
         "attr": "core_trend_window",
         "type": "int",
+        "group": "core",
+        "fingerprint": True,
+    },
+    "CORE_TREND_BAND_PCT": {
+        "attr": "core_trend_band_pct",
+        "type": "float",
         "group": "core",
         "fingerprint": True,
     },

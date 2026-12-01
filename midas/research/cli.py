@@ -123,6 +123,7 @@ def live_account_config() -> Any:
         ),
         core_allocation_pct=float(settings.core_allocation_pct) if core_on else 0.0,
         core_trend_window=int(settings.core_trend_window),
+        core_trend_band_pct=float(settings.core_trend_band_pct),
         cash_sleeve=bool(settings.core_cash_ticker.strip()),
         swing_budget_pct=float(swing_budget_pct()),
         swing=rules,

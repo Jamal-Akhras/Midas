@@ -10,8 +10,10 @@ from collections.abc import Callable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from midas.config import DEFAULT_CORE_TREND_BAND_PCT
 from midas.research.data import PriceData
 from midas.research.portfolio import fixed_weights, monthly_calendar, on_signal_change
+from midas.strategy.trend import trend_state
 
 ScoreFn = Callable[[PriceData, Sequence[str]], pd.DataFrame]
 
@@ -90,17 +92,34 @@ def dual_momentum(
     return pd.DataFrame(rows).T
 
 
-def tactical_sma(data: PriceData, assets: Sequence[str], *, window: int = 210) -> pd.DataFrame:
+def tactical_sma(
+    data: PriceData,
+    assets: Sequence[str],
+    *,
+    window: int = 210,
+    band_pct: float = DEFAULT_CORE_TREND_BAND_PCT,
+) -> pd.DataFrame:
     """Faber's GTAA: equal slices, each held only while above its own
-    moving average (the unheld slice sits in cash)."""
+    moving average (the unheld slice sits in cash).
+
+    With `band_pct` above 0 the decision is the live core book's:
+    midas.strategy.trend.trend_state, with each slice's state carried from
+    the previous rebalance row (a slice enters above the average x (1 + b),
+    leaves below x (1 - b), and keeps its state in between). The first row
+    starts with nothing held. `band_pct=0` is the bare close > average rule."""
     smas = {a: data.close[a].rolling(window).mean() for a in assets}
     sig, reb = monthly_calendar(data.index)
     slice_w = 1.0 / len(assets)
-    rows = {
-        rd: {a: slice_w * float(data.close.at[sd, a] > smas[a].at[sd]) for a in assets}
-        for sd, rd in zip(sig, reb, strict=True)
-        if all(not np.isnan(smas[a].at[sd]) for a in assets)
-    }
+    held = dict.fromkeys(assets, False)
+    rows: dict[pd.Timestamp, dict[str, float]] = {}
+    for sd, rd in zip(sig, reb, strict=True):
+        if any(np.isnan(smas[a].at[sd]) for a in assets):
+            continue
+        held = {
+            a: trend_state(float(data.close.at[sd, a]), float(smas[a].at[sd]), held[a], band_pct)
+            for a in assets
+        }
+        rows[rd] = {a: slice_w * float(held[a]) for a in assets}
     return pd.DataFrame(rows).T
 
 

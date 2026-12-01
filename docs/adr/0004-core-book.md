@@ -20,7 +20,12 @@ log) is sound and should not be duplicated.
 Add `midas.strategy.core`: equal slices of `CORE_ALLOCATION_PCT` of
 equity across `CORE_UNIVERSE`, each held only while above its
 `CORE_TREND_WINDOW`-day average, rebalanced monthly. The rule is the one
-`midas.research.strategies.tactical_sma` backtests.
+`midas.research.strategies.tactical_sma` backtests. Since 2026-12-02 both
+read one decision (`midas.strategy.trend.trend_state`) with a hysteresis
+band, `CORE_TREND_BAND_PCT` (default 1): a slice not held is entered above
+the average plus the band, a held one is left below the average minus it, and
+in between it keeps its state ("held" is an open core position live, the
+previous month's weight in the backtest). Band 0 is the bare comparison.
 
 The core book shares the account and the autonomy ladder with the
 committee and nothing else:

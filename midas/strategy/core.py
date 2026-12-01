@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -65,6 +65,7 @@ from midas.models import (
     aware,
     utcnow,
 )
+from midas.strategy.trend import trend_state
 
 logger = logging.getLogger(__name__)
 
@@ -186,11 +187,20 @@ def completed_bars(
 
 
 def trend_targets(
-    closes: Mapping[str, Sequence[float]], window: int
+    closes: Mapping[str, Sequence[float]],
+    window: int,
+    *,
+    band_pct: float | None = None,
+    held: Collection[str] = (),
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    """Equal slices, each held only while the last close is above the
-    `window`-day simple moving average. Tickers without enough history get
-    no slice (cash), and the detail says why."""
+    """Equal slices, each held per midas.strategy.trend.trend_state: the
+    last close against the `window`-day simple moving average, with the
+    CORE_TREND_BAND_PCT band (default the setting) around it and the tickers
+    in `held` keeping their state inside the band. Band 0 is the bare
+    `close > average` rule. Tickers without enough history get no slice
+    (cash), and the detail says why."""
+    if band_pct is None:
+        band_pct = float(settings.core_trend_band_pct)
     if not closes:
         return {}, {}
     slice_w = 1.0 / len(closes)
@@ -204,9 +214,16 @@ def trend_targets(
             continue
         sma = sum(values[-window:]) / window
         last = values[-1]
-        above = last > sma
+        was_held = ticker in held
+        above = trend_state(last, sma, was_held, band_pct)
         targets[ticker] = slice_w if above else 0.0
-        detail[ticker] = {"close": round(last, 4), "sma": round(sma, 4), "above": above}
+        detail[ticker] = {
+            "close": round(last, 4),
+            "sma": round(sma, 4),
+            "above": above,
+            "held": was_held,
+            "band_pct": band_pct,
+        }
     return targets, detail
 
 
@@ -367,7 +384,8 @@ def build_plan(db: Session, *, vetoes: Mapping[str, str] | None = None) -> CoreP
         closes[ticker] = series
         bar_dates[ticker] = str(data[-1].get("date", ""))[:10]
         prices[ticker] = _live_price(execute, ticker, series[-1])  # sizing only
-    targets, trend = trend_targets(closes, settings.core_trend_window)
+    held_now = {p.ticker for p in core_positions(db) if p.qty > 0}  # open core rows: the state
+    targets, trend = trend_targets(closes, settings.core_trend_window, held=held_now)
     for ticker, bar_date in bar_dates.items():
         trend.setdefault(ticker, {}).update(
             signal_date=bar_date, source=sources[ticker], adjustment=SIGNAL_ADJUSTMENT
