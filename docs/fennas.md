@@ -36,18 +36,18 @@ It does nothing for returns. It is a safety and accountability layer.
      anthropic: { format: anthropic, baseUrl: "https://api.anthropic.com" }
 
    models:
-     # a budget needs maxOutputTokens on every model the tenant uses; the
-     # exact shape is in the Fennas README (NEEDS CHECK against 0.1.0)
+     # a budget needs maxOutputTokens on every model the tenant uses;
+     # default and cap are required, floor is optional (256 if omitted)
      gpt-4o:            { provider: openai,    upstream: "gpt-4o",
-                          maxOutputTokens: { cap: 6000, floor: 6000 } }
+                          maxOutputTokens: { default: 6000, cap: 6000, floor: 6000 } }
      gpt-4o-mini:       { provider: openai,    upstream: "gpt-4o-mini",
-                          maxOutputTokens: { cap: 6000, floor: 6000 } }
+                          maxOutputTokens: { default: 6000, cap: 6000, floor: 6000 } }
      claude-opus-5-5:   { provider: anthropic, upstream: "claude-opus-5-5",
-                          maxOutputTokens: { cap: 6000, floor: 6000 } }
+                          maxOutputTokens: { default: 6000, cap: 6000, floor: 6000 } }
      claude-sonnet-5-5: { provider: anthropic, upstream: "claude-sonnet-5-5",
-                          maxOutputTokens: { cap: 6000, floor: 6000 } }
+                          maxOutputTokens: { default: 6000, cap: 6000, floor: 6000 } }
      claude-haiku-5-5:  { provider: anthropic, upstream: "claude-haiku-5-5",
-                          maxOutputTokens: { cap: 6000, floor: 6000 } }
+                          maxOutputTokens: { default: 6000, cap: 6000, floor: 6000 } }
 
    tenants:
      midas:
@@ -56,6 +56,10 @@ It does nothing for returns. It is a safety and accountability layer.
        budget: { limit: 10.00, period: daily }   # above DAILY_SPEND_LIMIT_USD
        showCosts: true
    ```
+
+   This shows only the keys Midas cares about. Merge it into the file
+   `init` writes, which also carries the policy, data-class and audit
+   sections the gateway needs to start.
 
    Model names must match `midas/providers/routing.yaml`, because Midas
    sends the routing name as the `model` field. Prices come from
