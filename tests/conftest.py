@@ -89,6 +89,18 @@ class FakeProvider:
 provider_error = object()
 
 
+def reset_settings_to_defaults(monkeypatch) -> None:
+    """Every setting back to the model's default, whatever the operator's
+    .env or the process environment says. Done by introspection, so a setting
+    added later (a credential, a webhook, an endpoint, a switch) is covered
+    without anyone remembering to list it. The suite's deliberate pins are
+    applied after this."""
+    import midas.config as _config
+
+    for name, field in _config.Settings.model_fields.items():
+        monkeypatch.setattr(_config.settings, name, field.get_default(call_default_factory=True))
+
+
 @pytest.fixture(autouse=True)
 def _pin_market_state(monkeypatch):
     """Tests must not depend on the wall clock or network: pretend the
@@ -106,6 +118,7 @@ def _pin_market_state(monkeypatch):
     import midas.config as _config
 
     monkeypatch.setattr(_config, "reload_settings", lambda: None)
+    reset_settings_to_defaults(monkeypatch)  # then the deliberate pins below
     monkeypatch.setattr(_config.settings, "alpaca_mirror_orders", False)
     # the suite's baseline must not depend on the operator's live .env:
     # these are the values the tests were written against

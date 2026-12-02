@@ -27,6 +27,12 @@ def broker_on(monkeypatch):
     monkeypatch.setattr(settings, "alpaca_mirror_orders", True)
     monkeypatch.setattr(settings, "alpaca_api_key", "k")
     monkeypatch.setattr(settings, "alpaca_api_secret", "s")
+    import httpx
+
+    def offline(url, *args, **kwargs):  # market data and the calendar: unreachable
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(httpx, "get", offline)
     monkeypatch.setattr(income, "fetch_fee_activities", lambda: [])
     monkeypatch.setattr(income, "fetch_div_activities", lambda: [])
     monkeypatch.setattr(income, "fetch_distributions", lambda symbols, start, end: [])
