@@ -31,6 +31,7 @@ MAX_REBALANCE_ATTEMPTS, while a broker rejection is this month's answer.
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -75,6 +76,7 @@ LAST_REBALANCE_KEY = "core_last_rebalance"
 ATTEMPTS_KEY = "core_rebalance_attempts"
 MAX_REBALANCE_ATTEMPTS = 3  # passes that may retry a rebalance with unfilled orders
 MIN_TRADE_USD = 25.0
+SHORTFALL_TOLERANCE = 0.001  # shares: the broker rounds fractional orders to 3 decimals
 SIGNAL_ADJUSTMENT = "all"  # splits and dividends: the basis the backtest averages
 
 
@@ -504,7 +506,8 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
     # The month is stamped only once this plan is the month's answer: nothing
     # to do, executed (terminal rejections included), proposed at L0, or
     # abandoned after MAX_REBALANCE_ATTEMPTS passes in which an order raised
-    # or the broker transiently failed to fill it.
+    # or the broker transiently failed to fill it (or part filled it). A retry
+    # plans afresh from current holdings and the signal bar of ITS day.
     if not plan.orders:
         _mark_rebalanced(db, run.id)
         run.status = RunStatus.done
@@ -687,7 +690,7 @@ def _sell_slice(
         if qty >= position.qty - 1e-9:  # rounding must not leave a dust row open
             qty = position.qty
         reason = OrderReason.exit if qty >= position.qty else OrderReason.trim
-        _place(
+        order = _place(
             db,
             artifact,
             planned,
@@ -699,7 +702,12 @@ def _sell_slice(
             approved_by,
             report,
         )
-        remaining -= qty
+        if order.status == OrderStatus.filled:
+            remaining -= order.qty  # what the broker sold, not what was asked
+            if qty - order.qty > SHORTFALL_TOLERANCE:
+                break  # short fill: the remainder is the retry's to plan
+        else:
+            remaining -= qty
 
 
 def _buy_slice(
@@ -725,6 +733,21 @@ def _buy_slice(
                 db,
                 event_type="core.skipped",
                 summary=f"{planned.ticker}: buy skipped, core allocation is full",
+                run_id=artifact.run_id,
+            )
+            return
+    # a cash rejection is terminal for the month, so never size a buy above
+    # the cash the ledger holds (floored to the three decimals the broker adopts)
+    from midas.execution import paper_broker
+
+    cash = float(paper_broker.get_account(db)["cash"])
+    if qty * planned.est_price > cash:
+        qty = math.floor(max(cash, 0.0) / planned.est_price * 1000 + 1e-9) / 1000
+        if qty * planned.est_price < MIN_TRADE_USD:
+            record_event(
+                db,
+                event_type="core.skipped",
+                summary=f"{planned.ticker}: buy skipped, not enough paper cash",
                 run_id=artifact.run_id,
             )
             return
@@ -757,6 +780,8 @@ def _place(
     report: ExecutionReport,
 ) -> Order:
     """One core order: created, audited, submitted, and booked on a fill.
+    A fill short of the request (a partial fill) is booked at the filled
+    quantity and counts as unfinished, so a later pass plans the remainder.
     `position` is the row a sell reduces or a buy tops up (None: a new row)."""
     from midas.execution import paper_broker
 
@@ -788,11 +813,16 @@ def _place(
         subject_type="order",
         subject_id=order.id,
     )
+    requested = order.qty
     paper_broker.submit(db, order)
     if order.status == OrderStatus.filled:
         pos = paper_broker.apply_fill_to_position(db, order, thesis)
         pos.book = CORE_BOOK
         thesis.status = ThesisStatus.executed
+        if requested - order.qty > SHORTFALL_TOLERANCE:
+            report.transient[planned.ticker] = (
+                f"partial fill: {order.qty:g} of {requested:g}; remainder retried"
+            )
         report.fills.append(
             {
                 "ticker": planned.ticker,
@@ -803,7 +833,7 @@ def _place(
         )
     elif order.status == OrderStatus.rejected:
         report.rejected[planned.ticker] = order.error
-        if paper_broker.is_transient_rejection(order):
+        if paper_broker.is_retryable_rejection(order):
             report.transient[planned.ticker] = order.error
         record_event(
             db,

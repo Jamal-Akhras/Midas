@@ -290,6 +290,25 @@ not yet cut a release, so everything sits under Unreleased.
   read: a fill that lands during the cancel (or a partial fill) is booked as a
   fill instead of recorded as rejected, and an order whose state cannot be
   established is rejected for good with an `ops.alert` rather than retried.
+- A core rebalance with an order the broker did not fill (Alpaca unreachable, a
+  gateway error, unfilled after the 8-second wait, or only part filled) no
+  longer stamps the month: it retries on later passes under the existing
+  3-pass budget, then stamps and raises an `ops.alert` naming the orders that
+  never filled. A retry plans afresh from current holdings, so filled orders
+  are not repeated, and on a later day it uses that day's signal bar. Risk,
+  cash, limit and broker-refused (4xx) orders are still the month's answer.
+  A core buy is now capped at the ledger cash (floored to three decimals) so a
+  cent of drift cannot cost a slice its month.
+- A mirrored order that times out at Alpaca is cancelled (re-sent while it
+  reads live; `pending_cancel` is read on) and its final state read: a fill
+  that lands during the cancel, or a partial fill, is booked at the filled
+  quantity. A submit whose outcome is unknown (read timeout, 5xx, unparsable
+  reply) is looked up by client order id before anything is concluded; a plain
+  connect failure is a transient outage. An order whose state still cannot be
+  established is flagged `broker_unresolved` and alerts once; before any
+  later order in that symbol (core or swing) goes out, the broker is asked
+  what became of it, a late fill is booked, and the new order waits a pass.
+  Waits are bounded: at most 94 seconds per order.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are
