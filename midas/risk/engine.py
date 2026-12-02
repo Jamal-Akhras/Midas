@@ -238,6 +238,15 @@ def swing_budget_pct() -> float:
 CASH_FILL_ALLOWANCE = 0.005
 
 
+def _floor_qty(qty: float) -> float:
+    """Quantity rounded down to the three decimals Alpaca keeps (whole
+    shares when fractional shares are off); the epsilon absorbs float noise
+    such as 1.4999999999 for an exact 1.5."""
+    if not settings.fractional_shares:
+        return float(int(qty + 1e-9))
+    return math.floor(qty * 1000 + 1e-6) / 1000
+
+
 def spendable_cash_usd(db: Session) -> float:
     """Cash a swing entry may size against: the account's cash less the
     fill allowance. Never negative."""
@@ -250,8 +259,8 @@ def swing_room_usd(db: Session, account_equity: float) -> float:
     """What the swing book still has free: the smaller of the budget (less
     what is held) and the cash that exists, less one full position for every
     thesis that is approved and waiting to fill. The cycle gate, the
-    committee's quoted budget and the executor's cash cap all read this, so
-    they cannot disagree. A committee run while this is under the smallest
+    committee's quoted budget read this; the executor sizes against the same
+    `spendable_cash_usd`, so they cannot disagree. A committee run while this is under the smallest
     position cannot end in a trade; its risk check can only refuse."""
     budget = account_equity * swing_budget_pct() / 100.0
     slot = account_equity * float(settings.max_notional_pct_per_trade) / 100.0
@@ -361,7 +370,9 @@ def check_shares_trade(
             * scale  # half size is half the position, not half a risk budget
             / max(entry_price, 0.01)
         )
-        notional_cap_qty = round(raw_cap, 3) if settings.fractional_shares else int(raw_cap)
+        # round DOWN (as the cash cap does): rounding to nearest could put the
+        # notional a few cents past the budget and fail total_exposure
+        notional_cap_qty = _floor_qty(raw_cap)
         if notional_cap_qty < max_qty:
             max_qty = notional_cap_qty
             _check(
@@ -378,11 +389,7 @@ def check_shares_trade(
         if spendable_cash is not None:
             # round DOWN to the three decimals Alpaca keeps, so qty x entry
             # (the limit the order carries) cannot pass the cash
-            cash_qty = (
-                math.floor(spendable_cash / max(entry_price, 0.01) * 1000) / 1000
-                if settings.fractional_shares
-                else int(spendable_cash / max(entry_price, 0.01))
-            )
+            cash_qty = _floor_qty(spendable_cash / max(entry_price, 0.01))
             if cash_qty < max_qty:
                 max_qty = cash_qty
                 _check(

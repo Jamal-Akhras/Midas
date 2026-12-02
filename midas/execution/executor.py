@@ -42,6 +42,10 @@ class ExecutionRefused(Exception):
     """The execution-time risk re-check said no. Code wins."""
 
 
+class CashLimited(ExecutionRefused):
+    """The cash that exists sizes the entry below the minimum position."""
+
+
 class AwaitingEntryZone(ExecutionRefused):
     """Spot is above the entry zone: not an error, re-checked each pass."""
 
@@ -153,6 +157,14 @@ def execute_thesis(db: Session, thesis: TradeThesis, *, approved_by: str) -> Ord
         )
         # the engine already floors the size at MIN_SWING_NOTIONAL_USD; a
         # fraction of a share is a valid size (FRACTIONAL_SHARES)
+        if "cash_cap" in rc.checks and (
+            not rc.checks.get("min_notional", {}).get("ok", True)
+            or not rc.checks.get("size_nonzero", {}).get("ok", True)
+        ):
+            raise CashLimited(
+                f"cash-limited size ${rc.max_qty * thesis.entry_zone_high:,.2f} is below "
+                f"the ${settings.min_swing_notional_usd:,.0f} minimum"
+            )
         if not rc.ok or rc.max_qty <= 0:
             raise ExecutionRefused(f"execution-time risk re-check failed: {rc.checks}")
         qty = rc.max_qty

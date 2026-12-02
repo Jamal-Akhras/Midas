@@ -616,6 +616,10 @@ def execute_approved_theses(db: Session) -> int:
             db.commit()  # the rejection and its audit event are the record
         except executor.AwaitingEntryZone as exc:
             _note_waiting(db, thesis, str(exc))
+        except executor.CashLimited as exc:
+            # a standing state until cash frees or the thesis expires: noted
+            # once, no refused order and no push per pass
+            _note_waiting(db, thesis, str(exc), event_type="thesis.cash_limited")
         except executor.ExecutionRefused as exc:
             record_event(
                 db,
@@ -642,7 +646,9 @@ def execute_approved_theses(db: Session) -> int:
     return count
 
 
-def _note_waiting(db: Session, thesis: TradeThesis, note: str) -> None:
+def _note_waiting(
+    db: Session, thesis: TradeThesis, note: str, event_type: str = "thesis.waiting"
+) -> None:
     """A thesis above its entry zone is a normal state, not an error: audit
     it once, then stay silent until the price enters the zone or the thesis
     expires - no rejected order row and no event per pass."""
@@ -650,14 +656,14 @@ def _note_waiting(db: Session, thesis: TradeThesis, note: str) -> None:
 
     seen = db.scalar(
         select(AuditEvent).where(
-            AuditEvent.event_type == "thesis.waiting", AuditEvent.subject_id == thesis.id
+            AuditEvent.event_type == event_type, AuditEvent.subject_id == thesis.id
         )
     )
     if seen is not None:
         return
     record_event(
         db,
-        event_type="thesis.waiting",
+        event_type=event_type,
         summary=f"{thesis.ticker}: {note}",
         subject_type="thesis",
         subject_id=thesis.id,
@@ -1306,6 +1312,17 @@ def maybe_auto_cycle(session_factory: Callable[[], Session], router: ModelRouter
     _persist()  # visible in the UI even while committees are still running
     for cand in kept:
         t = cand["ticker"]
+        with session_factory() as db:
+            # an approved thesis holds its slot: re-ask the gate before every
+            # committee, so none is run (or told $0 of room) for a book that
+            # is full. A skipped candidate has no verdict, so no cooldown.
+            full = (
+                risk_engine.swing_room_usd(db, float(paper_broker.get_account(db)["equity"]))
+                < settings.min_swing_notional_usd
+            )
+        if full:
+            results[t] = "skipped (no room for another position)"
+            continue
         results[t] = "committee running..."
         _persist()
         try:

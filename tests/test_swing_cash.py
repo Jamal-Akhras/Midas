@@ -74,7 +74,9 @@ def test_a_fill_at_the_limit_cannot_exceed_cash(db, monkeypatch):
 def test_a_cash_limited_size_under_the_minimum_is_skipped_with_a_reason(db, monkeypatch):
     _core_account(db, monkeypatch, cash=20.0, equity=847.78)
     th = _thesis(db, "AAA", lo=99.0, hi=100.0, stop=95.0)
-    with pytest.raises(executor.ExecutionRefused, match="cash_cap"):
+    with pytest.raises(
+        executor.ExecutionRefused, match="cash-limited size .* below the .* minimum"
+    ):
         executor.execute_thesis(db, th, approved_by="test")
     assert db.query(Order).count() == 0
 
@@ -96,3 +98,77 @@ def test_the_committee_is_quoted_the_gates_room_not_sixty_percent(db, monkeypatc
     room = engine.swing_room_usd(db, 973.85)
     assert f"${room:,.2f}" in text
     assert "584" not in text  # 60% of equity
+
+
+def test_the_notional_cap_rounds_down_so_it_cannot_pass_the_budget(db, monkeypatch):
+    # core drifted: cash $155.82 is above the 15% budget of $146.0775, so the
+    # budget (not cash) binds; 1.461 shares at $100 would be $146.10
+    _core_account(db, monkeypatch, cash=155.82, equity=973.85)
+    th = _thesis(db, "AAA", lo=99.0, hi=100.0, stop=95.0)
+    order = executor.execute_thesis(db, th, approved_by="test")
+    assert order.status == OrderStatus.filled, order.error
+    assert order.qty * 100.0 <= 973.85 * 0.15
+
+
+def test_the_committee_sizes_with_the_cash_cap_the_executor_will_use(db, monkeypatch):
+    _core_account(db, monkeypatch, cash=146.07, equity=973.85)
+    seen = {}
+    real = engine.check_shares_trade
+
+    def spy(db, **kw):
+        seen.update(kw)
+        return real(db, **kw)
+
+    monkeypatch.setattr(engine, "check_shares_trade", spy)
+    committee._provisional_shares_check(db, equity=973.85, spot=100.0, stop=98.0, sector="Tech")
+    assert seen["spendable_cash"] == pytest.approx(engine.spendable_cash_usd(db))
+
+
+def test_a_cash_skipped_thesis_is_noted_once_not_every_pass(db, monkeypatch):
+    from midas.models import AuditEvent
+    from midas.scheduler import monitor
+
+    _core_account(db, monkeypatch, cash=20.0, equity=847.78)
+    th = _thesis(db, "AAA", lo=99.0, hi=100.0, stop=95.0)
+    for _ in range(4):
+        monitor.execute_approved_theses(db)
+        db.commit()
+    events = db.query(AuditEvent).all()
+    assert [e for e in events if e.event_type == "order.refused"] == []
+    noted = [e for e in events if e.event_type == "thesis.cash_limited"]
+    assert len(noted) == 1
+    assert noted[0].subject_id == th.id
+    assert "is below the $25 minimum" in noted[0].summary
+    assert len(noted[0].summary) < 160
+
+
+def test_the_cycle_stops_running_committees_once_the_room_is_gone(factory, monkeypatch):
+    from midas.pipeline import committee as committee_mod
+    from midas.pipeline import screen
+    from midas.scheduler import monitor
+
+    monkeypatch.setattr(settings, "auto_cycle_weekdays", "mon,tue,wed,thu,fri,sat,sun")
+    monkeypatch.setattr(settings, "auto_cycle_max_committees", 5)
+    monkeypatch.setattr(monitor, "_minutes_since_open", lambda: 75.0)
+    cands = [{"ticker": t, "score": s} for t, s in (("AAA", 3), ("BBB", 2), ("CCC", 1))]
+    monkeypatch.setattr(screen, "run_screen", lambda f, r: {"candidates": cands})
+    ran = []
+
+    class _Status:
+        value = "done"
+
+    def fake_committee(session_factory, router, ticker):
+        ran.append(ticker)
+        with session_factory() as db:  # the first one is approved: it holds the slot
+            _thesis(db, ticker, lo=99.0, hi=100.0, stop=95.0)
+            db.commit()
+        return type("R", (), {"status": _Status})()
+
+    monkeypatch.setattr(committee_mod, "run_committee", fake_committee)
+    with factory() as db:
+        paper_broker.set_account(db, cash=1_000.0, equity=1_000.0)
+        db.commit()
+    out = monitor.maybe_auto_cycle(factory, None)
+    assert ran == ["AAA"]
+    assert out["committees"]["BBB"].startswith("skipped (no room")
+    assert out["committees"]["CCC"].startswith("skipped (no room")

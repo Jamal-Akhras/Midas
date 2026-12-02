@@ -842,11 +842,11 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
             # 2026-11-09) - a bogus refusal, not a risk finding.
             long_move = abs(float(bull.get("expected_move_pct") or 0)) or 4.0
             stop = _provisional_stop("bullish", spot, long_move)
-            rc = risk_engine.check_shares_trade(
+            rc = _provisional_shares_check(
                 db,
-                account_equity=equity,
-                entry_price=spot,
-                stop_price=stop,
+                equity=equity,
+                spot=spot,
+                stop=stop,
                 sector=sector,
                 risk_scale=0.5 if earnings_window else 1.0,
             )
@@ -1124,6 +1124,22 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
             thesis.id,
             status=RunStatus.awaiting_approval,
         )
+
+
+def _provisional_shares_check(
+    db: Session, *, equity: float, spot: float, stop: float, sector: str, risk_scale: float = 1.0
+):
+    """The committee's shares sizing: the same capped size the executor will
+    use (cash cap included), so the two risk checks cannot disagree."""
+    return risk_engine.check_shares_trade(
+        db,
+        account_equity=equity,
+        entry_price=spot,
+        stop_price=stop,
+        sector=sector,
+        risk_scale=risk_scale,
+        spendable_cash=risk_engine.spendable_cash_usd(db),
+    )
 
 
 def swing_budget_text(db: Session) -> str:
