@@ -194,6 +194,10 @@ not yet cut a release, so everything sits under Unreleased.
   `cost.divergence` audit event when they disagree; `docs/fennas.md`.
 
 ### Changed
+- The market regime flag is now the core book's trend fact for SPY: the last completed
+  daily close against the average of completed closes, on dividend-adjusted bars, strict
+  `>`, no hysteresis band. It no longer reads a partial bar or depends on the time of day
+  it is computed; the stored value names the deciding bar (`signal_date`, `adjustment`).
 - The optional LLM gateway is now Fennas (renamed from Tollgate, 0.1.0): the
   cost ledger reads `X-Fennas-Cost`, and `docs/tollgate.md` is `docs/fennas.md`.
 - The core trend signal reads dividend-adjusted daily bars (Alpaca `adjustment=all`, 

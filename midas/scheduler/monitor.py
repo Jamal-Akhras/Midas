@@ -768,30 +768,62 @@ _regime_cache: dict = {"date": "", "risk_on": True, "detail": ""}
 
 
 def market_regime(db: Session) -> dict:
-    """Risk-on/off from SPY vs its 200-day average (cached per day).
+    """Risk-on/off: the same fact as the core book's trend signal, for SPY.
+    The last COMPLETED daily close against the average of the last
+    CORE_TREND_WINDOW completed closes, on the core's price basis
+    (SIGNAL_ADJUSTMENT), strict `close > average`. A partial bar for the
+    session in progress is dropped, so the answer is the same at 00:05 UTC,
+    mid-session or after a restart. There is deliberately NO hysteresis
+    band here: CORE_TREND_BAND_PCT was approved for the core book only.
+    Cached per UTC day; the stored value names the bar that decided.
     Data unavailable -> risk-on with a warning: stops still protect, and a
     data outage should not silently freeze the whole strategy."""
     today = utcnow().date().isoformat()
     if _regime_cache["date"] == today:
         return dict(_regime_cache)
     risk_on, detail = True, "no data (defaulting risk-on)"
+    signal_date = ""
+    adjustment = ""
     if settings.regime_filter_enabled:
         try:
+            from midas.strategy import core as core_book
             from midas.tools.market_data import get_daily_bars
 
-            bars = get_daily_bars("SPY", days=210).data
-            closes = [b["close"] for b in bars]
-            if len(closes) >= 150:
-                ma = sum(closes[-200:]) / len(closes[-200:])
-                spot = closes[-1]
-                risk_on = spot >= ma
-                detail = f"SPY {spot:.0f} vs 200d {ma:.0f}"
+            window = settings.core_trend_window
+            adjustment = core_book.SIGNAL_ADJUSTMENT
+            raw = get_daily_bars("SPY", days=window + 10, adjustment=adjustment).data
+            bars = core_book.completed_bars(raw, core_book.today_et())
+            closes = [float(b["close"]) for b in bars]
+            if len(closes) >= window:
+                targets, trend = core_book.trend_targets({"SPY": closes}, window, band_pct=0.0)
+                risk_on = bool(trend["SPY"]["above"])
+                signal_date = str(bars[-1].get("date", ""))[:10]
+                detail = (
+                    f"SPY {trend['SPY']['close']:.0f} vs {window}d {trend['SPY']['sma']:.0f}"
+                    f" (close of {signal_date}, {adjustment}-adjusted)"
+                )
         except Exception as exc:
             logger.warning("regime check failed: %s", type(exc).__name__)
     else:
         detail = "filter disabled"
-    _regime_cache.update(date=today, risk_on=risk_on, detail=detail)
-    _upsert_state(db, "market_regime", {"date": today, "risk_on": risk_on, "detail": detail})
+    _regime_cache.update(
+        date=today,
+        risk_on=risk_on,
+        detail=detail,
+        signal_date=signal_date,
+        adjustment=adjustment,
+    )
+    _upsert_state(
+        db,
+        "market_regime",
+        {
+            "date": today,
+            "risk_on": risk_on,
+            "detail": detail,
+            "signal_date": signal_date,
+            "adjustment": adjustment,
+        },
+    )
     return dict(_regime_cache)
 
 
