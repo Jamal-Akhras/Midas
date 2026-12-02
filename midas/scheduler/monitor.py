@@ -1967,6 +1967,9 @@ def _run_monitor_pass(
     }
     with session_factory() as db:
         summary["swept"] = sweep_stale_runs(db)
+        from midas.execution.income import sync_income
+
+        sync_income(db)  # broker fees and distributions, before equity is marked
         equity = paper_broker.refresh_equity(db)
         from midas.models.history import record_equity_point
 

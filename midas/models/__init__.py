@@ -31,6 +31,7 @@ from midas.models.domain import (
     TradeThesis,
 )
 from midas.models.history import EquityPoint
+from midas.models.income import CashIncome
 from midas.models.ops import (
     ActorType,
     ApprovalRequest,
@@ -48,6 +49,7 @@ __all__ = [
     "AuditEvent",
     "Base",
     "Broker",
+    "CashIncome",
     "CheckpointStatus",
     "CheckpointTrigger",
     "CostEvent",
