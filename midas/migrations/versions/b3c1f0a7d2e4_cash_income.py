@@ -23,6 +23,7 @@ def upgrade() -> None:
         sa.Column("key", sa.String(length=160), nullable=False),
         sa.Column("symbol", sa.String(length=32), nullable=False),
         sa.Column("event_date", sa.String(length=10), nullable=False),
+        sa.Column("pay_date", sa.String(length=10), nullable=False),
         sa.Column("amount", sa.Float(), nullable=False),
         sa.Column("destination", sa.String(length=10), nullable=False),
         sa.Column("id", sa.Uuid(), nullable=False),

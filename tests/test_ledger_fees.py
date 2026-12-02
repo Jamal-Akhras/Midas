@@ -28,6 +28,8 @@ def broker_on(monkeypatch):
     monkeypatch.setattr(settings, "alpaca_api_key", "k")
     monkeypatch.setattr(settings, "alpaca_api_secret", "s")
     monkeypatch.setattr(income, "fetch_fee_activities", lambda: [])
+    monkeypatch.setattr(income, "fetch_div_activities", lambda: [])
+    monkeypatch.setattr(income, "fetch_distributions", lambda symbols, start, end: [])
 
 
 def fill(db, symbol, side, qty, day, price=100.0):
@@ -147,5 +149,14 @@ def test_nothing_is_fetched_when_the_broker_is_off(db, monkeypatch):
         raise AssertionError("fetched with the broker off")
 
     monkeypatch.setattr(income, "fetch_fee_activities", boom)
+    income.sync_income(db, today=TODAY)
+    assert account(db)["cash"] == 1000.0
+
+
+def test_a_fee_that_is_not_executed_is_not_deducted(db, monkeypatch):
+    start(db)
+    buy(db, "ACME", 1, date(2026, 11, 10))
+    pending = {**fee("p", day="2026-12-01"), "status": "pending_new"}
+    monkeypatch.setattr(income, "fetch_fee_activities", lambda: [pending])
     income.sync_income(db, today=TODAY)
     assert account(db)["cash"] == 1000.0

@@ -7,8 +7,8 @@ not yet cut a release, so everything sits under Unreleased.
 ## [Unreleased]
 
 ### Added
-- The ledger records broker fees and credits distributions. Each monitor pass
-  deducts Alpaca's FEE activities from ledger cash once each (`cash.fee`,
+- The ledger records broker fees and credits distributions. Once an hour, after
+  the stop layer and in its own database session, the monitor deducts Alpaca's FEE activities from ledger cash once each (`cash.fee`,
   keyed on the activity id; the first pass backfills them, which brings
   ledger cash to the broker's figure). For every distribution with an
   ex-date on or before today it credits per-share x the quantity held at the

@@ -39,8 +39,21 @@ so ledger cash drifted from the broker's.
    credited (also when the activity arrives after the bucket was credited:
    the credit moves from the bucket to cash).
 6. Data source: Alpaca's data API corporate-actions endpoint first, yfinance
-   as the fallback. A distribution seen late is credited on the pass that
-   first sees it, dated to its ex-date.
+   as the fallback, asked for rows up to 60 days ahead (the feed lists a
+   distribution only once it is far enough along: SGOV's 1 December row was
+   absent with an end date of today and present with a later one). A
+   distribution seen late is credited on the pass that first sees it, dated
+   to its ex-date, and on the ex-date it is booked when the session opens so
+   the credit and the price drop land in one equity point.
+7. The sync runs once an hour after the stop layer, in its own database
+   session that commits on success and rolls back on any error, with an
+   explicit timeout on every network call. Each credit is an insert-or-ignore
+   claim in the same transaction as its cash or bucket effect and its audit
+   event, so a pass killed half-way leaves nothing behind.
+8. Every broker DIV activity is adopted into ledger cash once (idempotent on
+   its activity id). One that pays a distribution already in the bucket,
+   matched by symbol and pay date (else the nearest earlier ex-date), takes
+   that credit out of the bucket; any other is logged as unmatched.
 
 ## Consequences
 
@@ -60,6 +73,17 @@ and tradable equity, not total equity.
 Loss limits keep reading tradable equity, so an ex-date price drop counts
 toward the day's loss anchor (about 0.25% of the account for SGOV in the
 85% configuration), where the equity curve shows none of it.
+
+Known limits, left alone on purpose: splits between a fill and an ex-date are
+not adjusted; fee reversals and DIVNRA (withholding) activities are not
+handled; a distribution rate revised after crediting is not re-credited; the
+standing-stop path stamps detection time rather than fill time on its fills,
+which can move a quantity across an ex-date. Code older than this change
+rebuilds `paper_account` from cash and equity alone and would erase the
+bucket, so the loop and the UI must both be restarted onto the new code
+together before the first credit; after a downgrade, clear `cash_income`
+rows and the bucket before upgrading again, or the claims will block
+credits that the erased bucket no longer holds.
 
 ## Alternatives considered
 

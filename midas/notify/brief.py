@@ -97,6 +97,7 @@ class Brief:
     spend_since_usd: float
     spend_today_usd: float
     daily_cap_usd: float
+    income: float = 0.0  # distributions credited to the bucket; not in `equity`
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -228,6 +229,7 @@ def build_brief(
         spend_since_usd=_spend_since(db, since),
         spend_today_usd=_spend_since(db, day_start),
         daily_cap_usd=float(settings.daily_spend_limit_usd),
+        income=float(account.get("distributions_usd") or 0.0),
     )
 
 
@@ -250,7 +252,8 @@ def format_brief(brief: Brief) -> str:
         f"Midas brief {brief.as_of:%a %d %b %H:%M} UTC, covering since {brief.since:%d %b %H:%M}"
     )
     change = f" ({brief.day_change_pct:+.2f}% today)" if brief.day_change_pct is not None else ""
-    lines.append(f"Account: equity ${brief.equity:,.2f}{change}, cash ${brief.cash:,.2f}")
+    income = f", income ${brief.income:,.2f} (not in equity)" if brief.income else ""
+    lines.append(f"Account: equity ${brief.equity:,.2f}{change}, cash ${brief.cash:,.2f}{income}")
     if brief.positions:
         lines.append("Positions:")
         for p in brief.positions:
@@ -357,6 +360,7 @@ def render_compact(brief: Brief, review: str | None = None, *, tz: tzinfo | None
     lines.append(
         f"<b>Midas</b> \u00b7 {esc(_local(brief.as_of, tz))} \u00b7 "
         f"<b>${brief.equity:,.2f}</b>{esc(change)} \u00b7 cash ${brief.cash:,.2f}"
+        + (f" \u00b7 income ${brief.income:,.2f}" if brief.income else "")
     )
     if brief.positions:
         marks = " \u00b7 ".join(
@@ -428,6 +432,7 @@ def render_telegram(
     change = f" ({brief.day_change_pct:+.2f}% today)" if brief.day_change_pct is not None else ""
     lines.append(
         f"\U0001f4b0 <b>Equity ${brief.equity:,.2f}</b>{esc(change)} \u00b7 cash ${brief.cash:,.2f}"
+        + (f" \u00b7 income ${brief.income:,.2f}" if brief.income else "")
     )
     if review:
         lines += ["", "\U0001f9e0 <b>Review</b>"]

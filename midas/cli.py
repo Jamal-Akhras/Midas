@@ -191,7 +191,12 @@ def main() -> None:
             refresh_equity(db)
             db.commit()
             account = get_account(db)
-            print(f"paper account: cash ${account['cash']:,.2f}  equity ${account['equity']:,.2f}")
+            print(
+                f"paper account: cash ${account['cash']:,.2f}  "
+                f"equity (tradable) ${account['equity']:,.2f}  "
+                f"income ${account['distributions_usd']:,.2f}  "
+                f"total ${account['total_equity']:,.2f}"
+            )
             for p in db.scalars(select(Position).where(Position.status == PositionStatus.open)):
                 mark = p.last_mark_price or p.avg_price
                 mult = 100 if p.instrument.value == "option" else 1

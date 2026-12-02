@@ -1967,9 +1967,6 @@ def _run_monitor_pass(
     }
     with session_factory() as db:
         summary["swept"] = sweep_stale_runs(db)
-        from midas.execution.income import sync_income
-
-        sync_income(db)  # broker fees and distributions, before equity is marked
         equity = paper_broker.refresh_equity(db)
         from midas.models.history import record_equity_point
 
@@ -2082,6 +2079,13 @@ def _run_monitor_pass(
         for position_id, trigger, reason in due:
             if trigger == CheckpointTrigger.invalidation:
                 _review(position_id, trigger, reason)
+
+    try:  # fees and distributions: after the stop layer, its own session, hourly
+        from midas.execution.income import run_income_sync
+
+        run_income_sync(session_factory)
+    except Exception:
+        logger.exception("income sync failed")
 
     if halted:
         summary["skipped_for_halt"] = [

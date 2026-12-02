@@ -18,8 +18,12 @@ class CashIncome(PKMixin, TimestampMixin, Base):
     key: Mapped[str] = mapped_column(String(160))
     symbol: Mapped[str] = mapped_column(String(32), default="")
     event_date: Mapped[str] = mapped_column(String(10), default="")
+    # a distribution's pay date, when the source gives one: a broker DIV
+    # activity is matched to a prior bucket credit by symbol and pay date
+    pay_date: Mapped[str] = mapped_column(String(10), default="")
     # signed dollars. fee: the broker's net_amount (negative); distribution:
     # what went to the bucket (0 when skipped or paid by the broker)
     amount: Mapped[float] = mapped_column(Float, default=0.0)
-    # where it went: cash | bucket | none
+    # where it went: cash | bucket | none | unmatched (a broker DIV adopted
+    # into cash that no distribution has claimed yet)
     destination: Mapped[str] = mapped_column(String(10), default="none")
