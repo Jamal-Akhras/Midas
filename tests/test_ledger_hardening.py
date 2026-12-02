@@ -459,7 +459,9 @@ def test_the_skip_event_is_written_once_for_a_buy_on_the_ex_date(db, monkeypatch
 # ---------------------------------- item 8: two on one ex-date
 
 
-def test_a_regular_and_a_special_on_one_ex_date_with_ids_are_both_credited(db, monkeypatch):
+def test_a_regular_and_a_special_on_one_ex_date_with_ids_are_summed_into_one_credit(
+    db, monkeypatch
+):
     start(db)
     fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
     regular = dist(per_share=0.30, id="ca-1")
@@ -468,7 +470,8 @@ def test_a_regular_and_a_special_on_one_ex_date_with_ids_are_both_credited(db, m
     for _ in range(2):
         income.sync_income(db, today=TODAY)
     assert account(db)["distributions_usd"] == 40.0
-    assert len(events(db, "cash.distribution")) == 2
+    assert len(events(db, "cash.distribution")) == 1
+    assert [r.key for r in rows(db, "distribution")] == ["SGOV:2026-12-01"]
 
 
 def test_same_day_amounts_without_ids_are_summed_into_one_credit(db, monkeypatch):
@@ -646,3 +649,204 @@ def test_the_brief_shows_income_beside_tradable_equity(db):
     brief = build_brief(db, now=utcnow())
     assert brief.income == 15.0
     assert "income $15.00" in format_brief(brief)
+
+
+# ----------------------------- re-review: one claim per symbol and ex-date
+
+
+def test_alpaca_then_yfinance_credits_the_same_distribution_once(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    alpaca = dist(per_share=0.30, id="ca-1")
+    yf = dist(per_share=0.30, pay=None, source="yfinance")
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [alpaca])
+    income.sync_income(db, today=TODAY)
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [yf])
+    income.sync_income(db, today=TODAY)
+    assert account(db)["distributions_usd"] == 15.0
+    assert len(events(db, "cash.distribution")) == 1
+
+
+def test_yfinance_then_alpaca_credits_the_same_distribution_once(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    yf = dist(per_share=0.30, pay=None, source="yfinance")
+    alpaca = dist(per_share=0.30, id="ca-1")
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [yf])
+    income.sync_income(db, today=TODAY)
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [alpaca])
+    income.sync_income(db, today=TODAY)
+    assert account(db)["distributions_usd"] == 15.0
+
+
+def test_a_reissued_action_id_credits_once(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    monkeypatch.setattr(
+        income, "fetch_distributions", lambda s, a, b: [dist(per_share=0.30, id="ca-1")]
+    )
+    income.sync_income(db, today=TODAY)
+    monkeypatch.setattr(
+        income, "fetch_distributions", lambda s, a, b: [dist(per_share=0.30, id="ca-1b")]
+    )
+    income.sync_income(db, today=TODAY)
+    assert account(db)["distributions_usd"] == 15.0
+
+
+# --------------------------- re-review: a late DIV settles the oldest credit
+
+
+def test_a_late_div_settles_the_oldest_unsettled_credit_not_the_nearest(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    dec = dist(ex="2026-12-01", pay="2026-12-04", per_share=0.30)
+    jan = dist(ex="2027-01-04", pay="2027-01-07", per_share=0.20)
+    feb = dist(ex="2027-02-01", pay="2027-02-04", per_share=0.40)
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [dec, jan, feb])
+    income.sync_income(db, today=date(2027, 2, 2))
+    assert account(db)["distributions_usd"] == 15.0 + 10.0 + 20.0
+    # December's DIV arrives in mid-February, dated like no credit's pay date
+    monkeypatch.setattr(
+        income, "fetch_div_activities", lambda: [div(1, day="2027-02-10", amount="14.99")]
+    )
+    income.sync_income(db, today=date(2027, 2, 10))
+    by_key = {r.key: r for r in rows(db, "distribution")}
+    assert by_key["SGOV:2026-12-01"].destination == "cash"  # the oldest, not February's
+    assert by_key["SGOV:2027-02-01"].destination == "bucket"
+    assert account(db)["distributions_usd"] == 30.0
+
+
+# ----------------------------------------- re-review: the yfinance fallback
+
+
+def test_a_symbol_yfinance_cannot_serve_is_skipped_not_fatal(monkeypatch):
+    import pandas as pd
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            if self.symbol == "GONE":
+                return pd.DataFrame()  # no Dividends column at all
+            idx = pd.DatetimeIndex(["2026-12-01"], tz="America/New_York")
+            return pd.DataFrame({"Dividends": [0.31]}, index=idx)
+
+    class FakeYF:
+        Ticker = FakeTicker
+
+    monkeypatch.setattr("midas.tools.market_data._yf", lambda: FakeYF)
+    got = income._fetch_yfinance_distributions(
+        ["GONE", "SGOV"], date(2026, 11, 1), date(2027, 1, 31)
+    )
+    assert [g["symbol"] for g in got] == ["SGOV"]
+
+
+def test_only_symbols_still_held_or_recently_closed_are_asked_about(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    fill(db, "OLD", OrderSide.buy, 5, utc(2026, 1, 5))
+    fill(db, "OLD", OrderSide.sell, 5, utc(2026, 2, 5))
+    fill(db, "NEW", OrderSide.buy, 5, utc(2026, 11, 1))
+    fill(db, "NEW", OrderSide.sell, 5, utc(2026, 11, 25))
+    seen = {}
+
+    def fake(symbols, a, b):
+        seen["args"] = (symbols, a, b)
+        return []
+
+    monkeypatch.setattr(income, "fetch_distributions", fake)
+    income.sync_income(db, today=TODAY)
+    assert seen["args"][0] == ["NEW", "SGOV"]  # OLD closed out long ago
+    assert seen["args"][1] == date(2026, 11, 1)
+
+
+# ------------------------------------- re-review: a failing stage is alerted
+
+
+def test_a_stage_that_keeps_failing_raises_one_alert_per_day(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+
+    def down():
+        raise RuntimeError("503")
+
+    monkeypatch.setattr(income, "fetch_fee_activities", down)
+    for _ in range(3):
+        income.sync_income(db, today=TODAY)
+    [alert] = events(db, "ops.alert")
+    assert "fees" in alert.summary
+    income.sync_income(db, today=date(2026, 12, 3))
+    assert len(events(db, "ops.alert")) == 2  # a new day, a new alert
+
+
+def test_a_healthy_sync_raises_no_alert(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    income.sync_income(db, today=TODAY)
+    assert events(db, "ops.alert") == []
+
+
+# --------------------------------------------- re-review: the mutation gaps
+
+
+def test_the_loss_halt_measures_tradable_equity_not_total(factory, demo_router, monkeypatch):
+    from datetime import timedelta
+
+    from midas.models import utcnow
+    from midas.risk import engine as risk_engine
+
+    now = utcnow()
+    with factory() as db:
+        start(db, cash=1000.0)
+        income.add_to_bucket(db, 100.0)  # total 1100: up on the day; tradable: down 5.7%
+        week = (now.date() - timedelta(days=now.weekday())).isoformat()
+        db.add(
+            SystemState(
+                key="equity_anchors",
+                value={
+                    "day": now.date().isoformat(),
+                    "day_equity": 1060.0,
+                    "week": week,
+                    "week_equity": 1060.0,
+                    "last_equity": 1060.0,
+                },
+            )
+        )
+        db.commit()
+    monkeypatch.setattr(paper_broker, "fetch_alpaca_account", lambda: None)
+    monitor.run_monitor_once(factory, demo_router)
+    with factory() as db:
+        assert risk_engine.get_halt(db) is not None
+
+
+def test_a_failing_stage_is_rolled_back_before_the_next_stage_commits(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    db.commit()
+    monkeypatch.setattr(
+        income,
+        "fetch_fee_activities",
+        lambda: [{"id": "a", "date": "2026-12-01", "net_amount": "-0.01", "status": "executed"}],
+    )
+    real = income.record_event
+
+    def flaky(db, **kw):
+        if kw["event_type"] == "cash.fee":
+            raise RuntimeError("fails after the claim and the cash effect")
+        return real(db, **kw)
+
+    monkeypatch.setattr(income, "record_event", flaky)
+    income.sync_income(db, today=TODAY, commit=True)  # the distribution stage then commits
+    assert rows(db, "fee") == []
+    assert account(db)["cash"] == 1000.0
+
+
+def test_the_direct_path_broker_div_row_carries_its_amount_and_date(db, monkeypatch):
+    start(db)
+    fill(db, "SGOV", OrderSide.buy, 50, utc(2026, 11, 20))
+    monkeypatch.setattr(income, "fetch_distributions", lambda s, a, b: [dist()])
+    monkeypatch.setattr(income, "fetch_div_activities", lambda: [div(1, day="2026-12-04")])
+    income.sync_income(db, today=TODAY)
+    [row] = rows(db, "broker_div")
+    assert row.amount == 14.99 and row.event_date == "2026-12-04"

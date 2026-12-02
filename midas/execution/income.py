@@ -48,14 +48,16 @@ logger = logging.getLogger(__name__)
 BUCKET_KEY = "distributions_usd"
 _MAX_PAGES = 50
 # a broker DIV activity is dated its pay date, which follows the ex-date by
-# days (SPY: about six weeks); without a matching pay date it is matched to
-# the nearest earlier ex-date inside this window
-_MATCH_DAYS = 120
+# days (SPY: about six weeks); without a matching pay date it settles the
+# oldest credit still in the bucket. A symbol closed out longer ago than
+# this is no longer asked about.
+_RECENT_DAYS = 120
 # the corporate-actions feed lists a distribution only once it is far enough
 # along (SGOV's 1 Dec row was absent with end=today and present with a later
 # end), so ask for future-dated rows; ex-dates after today are filtered out
 _LOOKAHEAD_DAYS = 60
 THROTTLE_KEY = "income_sync"
+ALERT_KEY = "income_outage_alert"
 _TIMEOUT = 10
 
 
@@ -209,6 +211,9 @@ def _fetch_yfinance_distributions(symbols: list[str], start: date, end: date) ->
             auto_adjust=False,
             timeout=_TIMEOUT,
         )
+        if "Dividends" not in frame:
+            logger.warning("yfinance has no dividend column for %s; skipped", symbol)
+            continue
         for stamp, amount in frame["Dividends"].items():
             ex = stamp.date()
             if start <= ex <= end and float(amount) > 0:
@@ -409,21 +414,21 @@ def _traded_on(orders: list[Order], symbol: str, day: date) -> bool:
 
 
 def _group(known: list[dict]) -> list[dict]:
-    """One entry per corporate action. A source that gives the action's own
-    id keeps a regular and a special distribution on one ex-date apart; a
-    source without ids has its same-day amounts summed into one credit."""
-    groups: dict[tuple[str, str, str], dict] = {}
+    """One entry per symbol and ex-date, whatever the source: the sum of that
+    day's rows from the source that answered. One claim per (symbol, ex-date)
+    is what keeps Alpaca's answer and yfinance's from both being credited."""
+    groups: dict[tuple[str, str], dict] = {}
     for d in known:
-        key = (d["symbol"], d["ex_date"], str(d.get("id") or ""))
+        key = (d["symbol"], d["ex_date"])
         if key in groups:
             groups[key]["per_share"] += float(d["per_share"])
         else:
             groups[key] = {**d, "per_share": float(d["per_share"])}
-    return sorted(groups.values(), key=lambda g: (g["ex_date"], g["symbol"], str(g.get("id"))))
+    return sorted(groups.values(), key=lambda g: (g["ex_date"], g["symbol"]))
 
 
 def _group_key(g: dict) -> str:
-    return f"{g['symbol']}:{g['ex_date']}" + (f":{g['id']}" if g.get("id") else "")
+    return f"{g['symbol']}:{g['ex_date']}"
 
 
 def _div_amount(d: dict) -> float:
@@ -432,11 +437,6 @@ def _div_amount(d: dict) -> float:
 
 def _div_symbol(d: dict) -> str:
     return str(d.get("symbol", "")).upper()
-
-
-def _nearest_earlier(ex_dates: list[date], paid: date) -> date | None:
-    ok = [e for e in ex_dates if e <= paid and (paid - e).days <= _MATCH_DAYS]
-    return max(ok) if ok else None
 
 
 def _broker_event(db: Session, d: dict, symbol: str, ex: str, **extra: Any) -> None:
@@ -459,13 +459,26 @@ def _broker_event(db: Session, d: dict, symbol: str, ex: str, **extra: Any) -> N
 
 
 def _find_broker_div(
-    divs: list[dict], div_claims: dict[str, str], g: dict, siblings: list[dict]
+    divs: list[dict],
+    div_claims: dict[str, str],
+    done: dict[str, str],
+    g: dict,
+    siblings: list[dict],
 ) -> dict | None:
     """The broker DIV that pays distribution `g`: same symbol and pay date,
-    else the one whose nearest earlier ex-date is this one. A DIV already
-    settled against another distribution is not available."""
+    else the DIV for which `g` is the oldest credit still unsettled (in the
+    bucket, or this one about to be). A DIV already settled is not
+    available."""
     ex, pay = _parse(g["ex_date"]), _parse(g.get("pay_date") or "")
-    sibling_ex = [e for e in (_parse(x["ex_date"]) for x in siblings) if e]
+    open_ex = sorted(
+        e
+        for e in (
+            _parse(x["ex_date"])
+            for x in siblings
+            if _group_key(x) == _group_key(g) or done.get(_group_key(x)) == "bucket"
+        )
+        if e
+    )
     sibling_pay = {_parse(x.get("pay_date") or "") for x in siblings}
     for d in divs:
         if _div_symbol(d) != g["symbol"] or div_claims.get(str(d.get("id"))) == "cash":
@@ -475,7 +488,8 @@ def _find_broker_div(
             continue
         if pay is not None and paid == pay:
             return d
-        if paid not in sibling_pay and _nearest_earlier(sibling_ex, paid) == ex:
+        eligible = [e for e in open_ex if e <= paid]
+        if paid not in sibling_pay and eligible and eligible[0] == ex:
             return d
     return None
 
@@ -489,10 +503,26 @@ def sync_distributions(db: Session, today: date) -> dict:
             first_fill[o.symbol] = day
     if not first_fill:
         return {"credited": 0}
+    net: dict[str, float] = {}
+    last_fill: dict[str, date] = {}
+    for o in orders:
+        net[o.symbol] = net.get(o.symbol, 0.0) + (o.qty if o.side == OrderSide.buy else -o.qty)
+        day = _et_date(o.filled_at)
+        if o.symbol not in last_fill or day > last_fill[o.symbol]:
+            last_fill[o.symbol] = day
+    # still held, or closed out recently enough that a late-published ex-date
+    # inside the holding window may still arrive; older names drop off
+    asked = sorted(
+        sym
+        for sym in first_fill
+        if net[sym] > 1e-9 or (today - last_fill[sym]).days <= _RECENT_DAYS
+    )
+    if not asked:
+        return {"credited": 0}
     try:
         known = fetch_distributions(
-            sorted(first_fill),
-            min(first_fill.values()),
+            asked,
+            min(first_fill[sym] for sym in asked),
             today + timedelta(days=_LOOKAHEAD_DAYS),
         )
         divs = fetch_div_activities()
@@ -514,14 +544,12 @@ def sync_distributions(db: Session, today: date) -> dict:
         key = _group_key(g)
         if ex is None or key in done or symbol not in first_fill:
             continue
-        if ex > today or (ex == today and not reached) or ex < first_fill[symbol]:
-            continue  # not yet, or before this ledger ever held it
+        if ex > today or (ex == today and not reached):
+            continue  # not yet: the session has not opened on the ex-date
         pay_s = g.get("pay_date") or ""
         qty = held_before(orders, symbol, ex)
         per_share = float(g["per_share"])
         base = {"symbol": symbol, "ex_date": ex_s, "pay_date": pay_s or None}
-        if g.get("id"):
-            base["action_id"] = g["id"]
         if qty <= 1e-9:
             if not _traded_on(orders, symbol, ex):
                 continue  # not held and not traded around it: nothing to say
@@ -538,7 +566,7 @@ def sync_distributions(db: Session, today: date) -> dict:
             )
             continue
         siblings = [x for x in groups if x["symbol"] == symbol]
-        broker = _find_broker_div(divs, div_claims, g, siblings)
+        broker = _find_broker_div(divs, div_claims, done, g, siblings)
         if broker is not None:
             amount = _div_amount(broker)
             if not _claim(
@@ -561,7 +589,15 @@ def sync_distributions(db: Session, today: date) -> dict:
                 )
                 row.destination = "cash"
             else:
-                _claim(db, kind="broker_div", key=div_id, symbol=symbol, destination="cash")
+                _claim(
+                    db,
+                    kind="broker_div",
+                    key=div_id,
+                    symbol=symbol,
+                    event_date=str(broker.get("date") or "")[:10],
+                    amount=amount,
+                    destination="cash",
+                )
                 _add_cash(db, amount)
             div_claims[div_id] = "cash"
             _broker_event(db, broker, symbol, ex_s)
@@ -632,11 +668,16 @@ def _adopt_broker_divs(
             else []
         )
         match = next((r for r in rows if paid and _parse(r.pay_date) == paid), None)
-        if match is None and paid is not None:
-            nearest = _nearest_earlier([e for e in (_parse(r.event_date) for r in rows) if e], paid)
-            match = next((r for r in rows if nearest and _parse(r.event_date) == nearest), None)
         if match is not None and match.destination != "bucket":
             match = None  # that distribution is already settled in cash
+        if match is None and paid is not None:
+            # no pay-date match: the oldest credit still in the bucket
+            unsettled = [
+                r
+                for r in rows
+                if r.destination == "bucket" and (_parse(r.event_date) or paid) <= paid
+            ]
+            match = min(unsettled, key=lambda r: r.event_date, default=None)
         destination = "cash" if match is not None else "unmatched"
         if not _claim(
             db,
@@ -689,7 +730,37 @@ def sync_income(db: Session, today: date | None = None, *, commit: bool = False)
             logger.warning("income %s stage failed: %s", name, type(exc).__name__)
             db.rollback()
             out[name] = {"error": type(exc).__name__}
+        if "error" in out[name]:
+            try:
+                _outage_alert(db, name, out[name]["error"], today)
+                if commit:
+                    db.commit()
+            except Exception:
+                db.rollback()
+                logger.warning("income outage alert failed")
     return out
+
+
+def _outage_alert(db: Session, stage: str, why: str, today: date) -> None:
+    """One ops.alert per New York day while a stage keeps failing. The day's
+    marker lives in system_state, so a restart does not alert twice."""
+    row = db.get(SystemState, ALERT_KEY)
+    marked = dict(row.value or {}) if row else {}
+    if marked.get(stage) == today.isoformat():
+        return
+    record_event(
+        db,
+        event_type="ops.alert",
+        summary=f"income sync stage '{stage}' is failing ({why}); retrying every pass",
+        actor_type=ActorType.system,
+        payload={"stage": stage, "why": why, "day": today.isoformat()},
+    )
+    marked[stage] = today.isoformat()
+    if row is None:
+        db.add(SystemState(key=ALERT_KEY, value=marked))
+    else:
+        row.value = marked
+    db.flush()
 
 
 def run_income_sync(

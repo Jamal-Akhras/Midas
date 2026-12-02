@@ -74,6 +74,14 @@ Loss limits keep reading tradable equity, so an ex-date price drop counts
 toward the day's loss anchor (about 0.25% of the account for SGOV in the
 85% configuration), where the equity curve shows none of it.
 
+There is exactly one claim per symbol and ex-date, whatever the source, and it
+credits the sum of that day's rows from the source that answered (so Alpaca's
+answer and yfinance's, or a reissued action id, can never both be credited).
+The limit: a special distribution that appears in the feed after its ex-date
+has been claimed is missed, never doubled. A broker DIV with no pay-date
+match settles the oldest credit still in the bucket. A symbol closed out more
+than 120 days ago is no longer asked about.
+
 Known limits, left alone on purpose: splits between a fill and an ex-date are
 not adjusted; fee reversals and DIVNRA (withholding) activities are not
 handled; a distribution rate revised after crediting is not re-credited; the
