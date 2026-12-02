@@ -10,6 +10,7 @@ import pytest
 from midas.config import settings
 from midas.execution import executor, paper_broker
 from midas.models import Order, OrderStatus
+from midas.pipeline import committee
 from midas.risk import engine
 from tests.test_execution_entry_gate import _open_position, _quote, _thesis
 
@@ -86,3 +87,12 @@ def test_ample_cash_sizes_exactly_as_before(db, monkeypatch):
     assert order.status == OrderStatus.filled
     assert order.qty == pytest.approx(1.5)  # 15% of $1,000 at $100: the notional cap
     assert "cash_cap" not in order.risk_check["checks"]
+
+
+def test_the_committee_is_quoted_the_gates_room_not_sixty_percent(db, monkeypatch):
+    monkeypatch.setattr(settings, "max_total_notional_pct", 60.0)
+    _core_account(db, monkeypatch, cash=146.07, equity=973.85)
+    text = committee.swing_budget_text(db)
+    room = engine.swing_room_usd(db, 973.85)
+    assert f"${room:,.2f}" in text
+    assert "584" not in text  # 60% of equity

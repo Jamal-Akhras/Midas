@@ -891,7 +891,6 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
                 db, run, "thesis already exists for this run", prior_thesis.id, status=status
             )
         _positions = risk_engine.open_positions(db)
-        _eq = _account_equity(db)
         _book = (
             "; ".join(
                 f"{p.ticker} {p.instrument.value} "
@@ -901,8 +900,7 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
             )
             or "empty"
         )
-        _deployed = risk_engine.open_notional_usd(db)
-        _budget = _eq * settings.max_total_notional_pct / 100
+        _budget_text = swing_budget_text(db)
         from midas.scheduler.monitor import recent_lessons
 
         _lessons = recent_lessons(db)
@@ -940,8 +938,7 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
             extra_context=(
                 "CURRENT PORTFOLIO (weigh concentration and correlation - a "
                 "candidate that duplicates existing exposure adds less than "
-                f"its standalone case suggests): {_book}. Deployed "
-                f"${_deployed:,.0f} of ${_budget:,.0f} budget; "
+                f"its standalone case suggests): {_book}. {_budget_text}; "
                 f"{len(_positions)}/{settings.max_open_positions} position "
                 "slots used." + _case_block + _lessons_block
             ),
@@ -1127,6 +1124,15 @@ def _run_stages(session_factory, router, ticker: str, run_id) -> CommitteeResult
             thesis.id,
             status=RunStatus.awaiting_approval,
         )
+
+
+def swing_budget_text(db: Session) -> str:
+    """The swing book's budget as the committee is told it: what is deployed
+    and the room left, the same number the cycle gate and the executor use
+    (core allocation, cash and waiting theses already taken out)."""
+    deployed = risk_engine.open_notional_usd(db)
+    room = max(risk_engine.swing_room_usd(db, _account_equity(db)), 0.0)
+    return f"Swing book: ${deployed:,.2f} deployed, ${room:,.2f} of room left for a new position"
 
 
 def _account_equity(db: Session) -> float:
