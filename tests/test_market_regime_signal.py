@@ -3,7 +3,8 @@ COMPLETED daily close against the 200-day average of completed closes, on
 the core's price basis, strict `>` and no hysteresis band. Computed at
 00:05 UTC or mid-session, it reads the same bar."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -42,6 +43,7 @@ def feed(monkeypatch):
     monkeypatch.setattr(core, "today_et", lambda: TODAY)
     monkeypatch.setattr(settings, "regime_filter_enabled", True)
     monkeypatch.setitem(monitor._regime_cache, "date", "")
+    monkeypatch.setitem(monitor._regime_cache, "session", "")
     return type("Feed", (), {"calls": calls, "state": state})
 
 
@@ -64,7 +66,7 @@ def test_partial_last_bar_is_ignored(db, feed):
 def test_same_answer_whether_or_not_the_partial_bar_exists(db, feed):
     _completed(feed, [100.0] * 199 + [110.0])
     before = real_market_regime(db)
-    monitor._regime_cache["date"] = ""
+    monitor._regime_cache.update(date="", session="")
     _completed(feed, [100.0] * 199 + [110.0], partial=1.0)
     after = real_market_regime(db)
     assert (before["risk_on"], before["signal_date"]) == (after["risk_on"], after["signal_date"])
@@ -105,3 +107,116 @@ def test_band_setting_does_not_touch_the_regime(db, feed, monkeypatch):
     monkeypatch.setattr(settings, "core_trend_band_pct", 5.0)
     _completed(feed, [100.0] * 199 + [101.0])  # above average, inside a 5% band
     assert real_market_regime(db)["risk_on"] is True
+
+
+# --- the clock: one answer per New York day, whatever the uptime -----------
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A movable clock for monitor and core, and a feed that, like Alpaca,
+    serves today's (partial or complete) bar once 09:30 New York has passed."""
+    now = {"t": None}
+    monkeypatch.setattr(monitor, "utcnow", lambda: now["t"])
+    monkeypatch.setattr(core, "utcnow", lambda: now["t"])
+    monkeypatch.setattr(settings, "regime_filter_enabled", True)
+    monitor._regime_cache.update(date="", session="")
+    closes = {date(2026, 11, 30): 101.0, date(2026, 12, 1): 90.0}
+
+    def fake(ticker, days=60, adjustment="split"):
+        et = now["t"].astimezone(ZoneInfo("America/New_York"))
+        last = et.date()
+        if (et.hour, et.minute) < (9, 30):
+            last -= timedelta(days=1)
+        out, d = [], last
+        while len(out) < days:
+            if d.weekday() < 5:
+                out.append({"date": d.isoformat(), "close": closes.get(d, 100.0)})
+            d -= timedelta(days=1)
+        return ToolResult(data=out[::-1], source="test")
+
+    monkeypatch.setattr(market_data, "get_daily_bars", fake)
+    return now
+
+
+def _utc(*a):
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_overnight_loop_and_fresh_start_read_the_same_bar(db, clock):
+    # the loop's first pass after 00:00 UTC is Tue 19:05 New York: Tuesday's
+    # close is final but today_et() is still Tuesday, so the cache from this
+    # pass may only live until New York midnight
+    clock["t"] = _utc(2026, 12, 2, 0, 5)
+    first = real_market_regime(db)
+    clock["t"] = _utc(2026, 12, 2, 15, 30)  # Wed 10:30 ET, same process
+    through_the_night = real_market_regime(db)
+    monitor._regime_cache.update(date="", session="")  # a restart at 10:30 ET
+    fresh = real_market_regime(db)
+    assert through_the_night["signal_date"] == fresh["signal_date"] == "2026-12-01"
+    assert through_the_night["risk_on"] == fresh["risk_on"] is False
+    assert first["signal_date"] == "2026-11-30"  # the pre-midnight read stays stale
+
+
+def test_stored_utc_date_follows_the_clock_between_midnights(db, clock):
+    # 00:05 UTC is still Tuesday in New York: the decision stands, but the
+    # stored `date` (which the UI compares with the UTC date) must be today's
+    clock["t"] = _utc(2026, 12, 1, 23, 0)
+    real_market_regime(db)
+    clock["t"] = _utc(2026, 12, 2, 0, 5)
+    real_market_regime(db)
+    assert db.get(SystemState, "market_regime").value["date"] == "2026-12-02"
+
+
+# --- the window is the regime's own --------------------------------------
+
+
+def test_window_is_independent_of_the_core_setting(db, feed, monkeypatch):
+    monkeypatch.setattr(settings, "core_trend_window", 20)
+    _completed(feed, [100.0] * 150 + [200.0] * 49 + [90.0])
+    # a 20-day window would read this as below nothing: the 200d average is ~126
+    out = real_market_regime(db)
+    assert out["risk_on"] is False
+    assert feed.calls[0]["days"] == 210 <= 250
+
+
+# --- a failed fetch is not a fact ------------------------------------------
+
+
+def test_failed_fetch_keeps_the_stored_regime_and_is_not_cached(db, feed, monkeypatch):
+    _completed(feed, [100.0] * 199 + [90.0])
+    assert real_market_regime(db)["risk_on"] is False
+    monitor._regime_cache.update(date="", session="")
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(market_data, "get_daily_bars", boom)
+    out = real_market_regime(db)
+    assert out["risk_on"] is False
+    assert "last stored" in out["detail"]
+    assert db.get(SystemState, "market_regime").value["risk_on"] is False
+    assert monitor._regime_cache["session"] == ""  # not cached: the next pass retries
+
+
+def test_failed_fetch_with_nothing_stored_defaults_risk_on_uncached(db, feed, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(market_data, "get_daily_bars", boom)
+    out = real_market_regime(db)
+    assert out["risk_on"] is True
+    assert "defaulting risk-on" in out["detail"]
+    assert monitor._regime_cache["session"] == ""
+    assert db.get(SystemState, "market_regime") is None
+
+
+def test_too_few_bars_is_named_and_not_cached(db, feed):
+    _completed(feed, [100.0] * 199 + [90.0])
+    real_market_regime(db)
+    monitor._regime_cache.update(date="", session="")
+    _completed(feed, [100.0] * 50)
+    out = real_market_regime(db)
+    assert "too few bars" in out["detail"]
+    assert out["risk_on"] is False  # the stored risk-off stands
+    assert monitor._regime_cache["session"] == ""

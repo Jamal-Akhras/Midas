@@ -194,6 +194,9 @@ not yet cut a release, so everything sits under Unreleased.
   `cost.divergence` audit event when they disagree; `docs/fennas.md`.
 
 ### Changed
+- The market regime flag is cached per New York day, not UTC day, so an overnight loop and a
+  restart read the same bar; it has its own 200-day window (not `CORE_TREND_WINDOW`); and a
+  failed or short fetch keeps the last stored regime and is retried, not cached as risk-on.
 - The market regime flag is now the core book's trend fact for SPY: the last completed
   daily close against the average of completed closes, on dividend-adjusted bars, strict
   `>`, no hysteresis band. It no longer reads a partial bar or depends on the time of day
