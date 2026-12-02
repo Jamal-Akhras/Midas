@@ -24,6 +24,7 @@ class Out(BaseModel):
     answer: str
 
 
+_dumps = json.dumps
 GOOD = json.dumps({"answer": "yes"})
 
 
@@ -58,7 +59,9 @@ def _parse(monkeypatch, usage: dict) -> ModelResponse:
     body = {"choices": [{"message": {"content": "{}"}}], "usage": usage}
 
     def fake_post(url, *, json=None, timeout=None, headers=None):  # noqa: A002
-        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+        return httpx.Response(
+            200, content=_dumps(body).encode(), request=httpx.Request("POST", url)
+        )
 
     monkeypatch.setattr(openai_provider.httpx, "post", fake_post)
     return openai_provider.OpenAIProvider().complete(
@@ -187,3 +190,35 @@ def test_the_daily_spend_cap_sums_the_corrected_figure(db, monkeypatch):
     monkeypatch.setattr(settings, "daily_spend_limit_usd", 0.0035)
     with pytest.raises(SpendLimitError):
         check_daily_spend(db)
+
+
+# ---------- hardening: non-finite counts, null cached price ----------
+
+INF = float("inf")
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": INF}},
+        {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": -INF}},
+        {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": float("nan")}},
+        {"prompt_tokens": INF, "prompt_tokens_details": {"cached_tokens": 50}},
+        {"prompt_tokens": float("nan"), "prompt_tokens_details": {"cached_tokens": 50}},
+    ],
+)
+def test_non_finite_counts_do_not_crash_the_provider(monkeypatch, usage):
+    usage = {**usage, "completion_tokens": INF}
+    resp = _parse(monkeypatch, usage)
+    assert resp.cached_tokens_in == 0
+    assert resp.tokens_in in (0, 100)
+    assert resp.tokens_out == 0
+
+
+def test_a_null_price_cached_in_falls_back_to_the_input_rate(db, tmp_path):
+    table = yaml.safe_load(ROUTING_PATH.read_text())
+    table["models"]["gpt-4o"]["price_cached_in"] = None
+    path = tmp_path / "routing.yaml"
+    path.write_text(yaml.safe_dump(table))
+    event = _run(db, UsageProvider("openai", tin=2728, cached=2560, tout=28), routing_path=path)
+    assert event.cost_usd == pytest.approx((2728 * 2.5 + 28 * 10.0) / 1_000_000)

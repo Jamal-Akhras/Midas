@@ -73,7 +73,9 @@ class ModelRouter:
         model without one bills them at price_in)."""
         m = self.models[model]
         cached_in = max(0, min(cached_in, tokens_in))
-        cached_rate = m.get("price_cached_in", m["price_in"])
+        cached_rate = m.get("price_cached_in")
+        if cached_rate is None:  # absent or null: no cached discount
+            cached_rate = m["price_in"]
         return (
             (tokens_in - cached_in) * m["price_in"]
             + cached_in * cached_rate

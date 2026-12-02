@@ -1,6 +1,7 @@
 """OpenAI provider (Chat Completions via httpx)."""
 
 import json
+import math
 import time
 from typing import Any
 
@@ -102,30 +103,34 @@ class OpenAIProvider:
             for c in msg.get("tool_calls") or []
         ]
         usage = data.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
+        prompt_tokens = _count(usage.get("prompt_tokens"))
         return ModelResponse(
             provider=self.name,
             model=model,
             text=msg.get("content") or "",
             tool_calls=tool_calls,
             tokens_in=prompt_tokens,
-            tokens_out=usage.get("completion_tokens", 0),
+            tokens_out=_count(usage.get("completion_tokens")),
             cached_tokens_in=_cached_tokens(usage, prompt_tokens),
             latency_ms=int((time.monotonic() - start) * 1000),
             gateway_cost_usd=gateway_cost(resp.headers),
         )
 
 
-def _cached_tokens(usage: dict, prompt_tokens: Any) -> int:
+def _count(raw: Any) -> int:
+    """A token count from a vendor payload: a finite non-negative number as
+    an int, anything else (absent, null, bool, text, inf, NaN) as 0."""
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw):
+        return 0
+    return max(0, int(raw))
+
+
+def _cached_tokens(usage: dict, prompt_tokens: int) -> int:
     """usage.prompt_tokens_details.cached_tokens, which is part of
     prompt_tokens. Absent, null or malformed is 0; never more than the prompt."""
     details = usage.get("prompt_tokens_details")
     raw = details.get("cached_tokens") if isinstance(details, dict) else None
-    if isinstance(raw, bool) or not isinstance(raw, int | float) or raw != raw:
-        return 0
-    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int | float):
-        return 0
-    return max(0, min(int(raw), int(prompt_tokens)))
+    return min(_count(raw), prompt_tokens)
 
 
 def _json_or_empty(raw: str) -> dict:
