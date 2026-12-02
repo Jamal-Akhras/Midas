@@ -194,6 +194,9 @@ not yet cut a release, so everything sits under Unreleased.
   `cost.divergence` audit event when they disagree; `docs/fennas.md`.
 
 ### Changed
+- The market regime row is committed when it is computed, so a later rollback in the pass
+  cannot leave it behind the cache; while the regime cannot be computed, one `ops.alert` per
+  New York day names the regime being held and its signal date.
 - The market regime flag is cached per New York day, not UTC day, so an overnight loop and a
   restart read the same bar; it has its own 200-day window (not `CORE_TREND_WINDOW`); and a
   failed or short fetch keeps the last stored regime and is retried, not cached as risk-on.

@@ -768,7 +768,7 @@ REGIME_WINDOW = 200  # the regime's own: the swing backtest hard-codes 200 too
 _regime_cache: dict = {"date": "", "session": "", "risk_on": True, "detail": ""}
 
 
-def _regime_fallback(db: Session, today: str, why: str) -> dict:
+def _regime_fallback(db: Session, today: str, session: str, why: str) -> dict:
     """A failed or short fetch is not a fact: keep the last stored regime
     (saying so), else default risk-on. Never cached and never written, so
     the next pass tries again and one outage cannot flip or freeze a day."""
@@ -778,7 +778,9 @@ def _regime_fallback(db: Session, today: str, why: str) -> dict:
     if row is not None and "risk_on" in row.value:
         kept = dict(row.value)
         kept["detail"] = f"{why}; kept last stored regime ({kept.get('detail', '')})"
+        _regime_outage_alert(db, session, kept, why)
         return kept
+    _regime_outage_alert(db, session, None, why)
     return {
         "date": today,
         "risk_on": True,
@@ -786,6 +788,33 @@ def _regime_fallback(db: Session, today: str, why: str) -> dict:
         "signal_date": "",
         "adjustment": "",
     }
+
+
+def _regime_outage_alert(db: Session, session: str, kept: dict | None, why: str) -> None:
+    """One ops.alert per New York day while the regime cannot be computed,
+    naming the regime being held and its signal date (a held risk-off with
+    the throttle at 0 blocks swing entries silently otherwise). The day's
+    marker lives in system_state so a restart does not alert twice."""
+    from midas.models import SystemState
+
+    marker = db.get(SystemState, "regime_outage_alert")
+    if marker is not None and marker.value.get("session") == session:
+        return
+    if kept is None:
+        held = "none stored; defaulting risk-on"
+    else:
+        held = (
+            f"{'risk-on' if kept.get('risk_on') else 'risk-off'} "
+            f"(signal date {kept.get('signal_date') or 'unknown'})"
+        )
+    record_event(
+        db,
+        event_type="ops.alert",
+        summary=f"market regime cannot be computed ({why}); holding {held}",
+        payload={"session": session, "held": held},
+    )
+    _upsert_state(db, "regime_outage_alert", {"session": session})
+    db.commit()  # see market_regime: the session is clean at both call sites
 
 
 def market_regime(db: Session) -> dict:
@@ -810,6 +839,7 @@ def market_regime(db: Session) -> dict:
         if _regime_cache["date"] != today:  # UTC midnight passed: same decision, today's date
             _regime_cache["date"] = today
             _upsert_state(db, "market_regime", _regime_state(_regime_cache))
+            db.commit()
         return dict(_regime_cache)
     risk_on, detail = True, "filter disabled"
     signal_date = ""
@@ -823,7 +853,7 @@ def market_regime(db: Session) -> dict:
             bars = core_book.completed_bars(raw, session)
             closes = [float(b["close"]) for b in bars]
             if len(closes) < REGIME_WINDOW:
-                return _regime_fallback(db, today, f"too few bars ({len(closes)})")
+                return _regime_fallback(db, today, session, f"too few bars ({len(closes)})")
             _, trend = core_book.trend_targets({"SPY": closes}, REGIME_WINDOW, band_pct=0.0)
             risk_on = bool(trend["SPY"]["above"])
             signal_date = str(bars[-1].get("date", ""))[:10]
@@ -833,7 +863,7 @@ def market_regime(db: Session) -> dict:
             )
         except Exception as exc:
             logger.warning("regime check failed: %s", type(exc).__name__)
-            return _regime_fallback(db, today, "no data")
+            return _regime_fallback(db, today, session, "no data")
     _regime_cache.update(
         date=today,
         session=session,
@@ -843,6 +873,11 @@ def market_regime(db: Session) -> dict:
         adjustment=adjustment,
     )
     _upsert_state(db, "market_regime", _regime_state(_regime_cache))
+    # Durable at the point it is computed: a rollback later in the pass must
+    # not leave the row (read by regime_throttle and the UI) behind the
+    # cache. Safe here: both callers reach this with a clean session (the
+    # pass commits just before; maybe_auto_cycle has only read).
+    db.commit()
     return dict(_regime_cache)
 
 

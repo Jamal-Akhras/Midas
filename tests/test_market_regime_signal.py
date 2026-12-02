@@ -220,3 +220,49 @@ def test_too_few_bars_is_named_and_not_cached(db, feed):
     assert "too few bars" in out["detail"]
     assert out["risk_on"] is False  # the stored risk-off stands
     assert monitor._regime_cache["session"] == ""
+
+
+# --- durability and silence ------------------------------------------------
+
+
+def test_stored_row_survives_a_later_rollback(db, factory, feed):
+    _completed(feed, [100.0] * 199 + [90.0])
+    real_market_regime(db)
+    db.rollback()  # a later failure in the same pass
+    with factory() as fresh:
+        row = fresh.get(SystemState, "market_regime")
+        assert row is not None and row.value["risk_on"] is False
+
+
+def _boom(*a, **k):
+    raise RuntimeError("down")
+
+
+def _alerts(db):
+    from sqlalchemy import select
+
+    from midas.models import AuditEvent
+
+    return list(db.scalars(select(AuditEvent).where(AuditEvent.event_type == "ops.alert")))
+
+
+def test_outage_alerts_once_per_new_york_day(db, feed, monkeypatch):
+    _completed(feed, [100.0] * 199 + [90.0])
+    real_market_regime(db)  # a stored risk-off, signal 2026-11-30
+    monitor._regime_cache.update(date="", session="")
+    monkeypatch.setattr(market_data, "get_daily_bars", _boom)
+    for _ in range(3):
+        real_market_regime(db)
+    alerts = _alerts(db)
+    assert len(alerts) == 1
+    assert "risk-off" in alerts[0].summary and "2026-11-30" in alerts[0].summary
+    monkeypatch.setattr(core, "today_et", lambda: "2026-12-02")  # a new day
+    real_market_regime(db)
+    real_market_regime(db)
+    assert len(_alerts(db)) == 2
+
+
+def test_no_alert_when_the_fetch_works(db, feed):
+    _completed(feed, [100.0] * 199 + [90.0])
+    real_market_regime(db)
+    assert _alerts(db) == []
