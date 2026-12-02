@@ -266,6 +266,12 @@ not yet cut a release, so everything sits under Unreleased.
 
 ### Fixed
 - Pinned by test that the yfinance bar fallback returns the last `days` bars (a 210-bar request gets 210, fewer for a new listing); the suspected calendar-day reading of `period="210d"` was checked against yfinance 1.5.1 and does not occur, so no code changed.
+- A swing entry is sized to the cash that exists (less a 0.5% fill allowance, quantity
+  rounded down), so a full-size entry is no longer refused by a cent after the
+  committee has run; a cash-limited size under the floor is skipped with a
+  `cash_cap` reason.
+- The committee is quoted the swing room the cycle gate uses
+  (`risk.engine.swing_room_usd`, capped by cash), not 60% of equity.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are

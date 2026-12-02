@@ -6,6 +6,7 @@ positions, sector concentration. Checked at recommendation time AND again
 at execution time.
 """
 
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -228,11 +229,30 @@ def swing_budget_pct() -> float:
     return max(pct, 0.0)
 
 
+# What a swing entry leaves unspent for the price moving between sizing and
+# fill. The paper broker refuses any buy whose notional passes cash, and a
+# fractional entry goes to Alpaca as a MARKET order (fractional orders cannot
+# carry a limit), so it can fill above the limit we sized at. Half a percent
+# is wider than one session-open tick on the liquid names the screen admits
+# and costs a $146 entry about 70 cents of size.
+CASH_FILL_ALLOWANCE = 0.005
+
+
+def spendable_cash_usd(db: Session) -> float:
+    """Cash a swing entry may size against: the account's cash less the
+    fill allowance. Never negative."""
+    from midas.execution.paper_broker import get_account
+
+    return max(float(get_account(db)["cash"]) * (1.0 - CASH_FILL_ALLOWANCE), 0.0)
+
+
 def swing_room_usd(db: Session, account_equity: float) -> float:
-    """What the swing budget still has free: the budget, less what is held,
-    less one full position for every thesis that is approved and waiting to
-    fill. A committee run while this is under the smallest position cannot
-    end in a trade; its risk check can only refuse."""
+    """What the swing book still has free: the smaller of the budget (less
+    what is held) and the cash that exists, less one full position for every
+    thesis that is approved and waiting to fill. The cycle gate, the
+    committee's quoted budget and the executor's cash cap all read this, so
+    they cannot disagree. A committee run while this is under the smallest
+    position cannot end in a trade; its risk check can only refuse."""
     budget = account_equity * swing_budget_pct() / 100.0
     slot = account_equity * float(settings.max_notional_pct_per_trade) / 100.0
     waiting = len(
@@ -245,7 +265,8 @@ def swing_room_usd(db: Session, account_equity: float) -> float:
             )
         )
     )
-    return budget - open_notional_usd(db) - waiting * slot
+    free = min(budget - open_notional_usd(db), spendable_cash_usd(db))
+    return free - waiting * slot
 
 
 # ---------- sizing ----------
@@ -260,13 +281,15 @@ def check_shares_trade(
     sector: str = "",
     first_target: float | None = None,
     risk_scale: float = 1.0,
+    spendable_cash: float | None = None,
 ) -> RiskCheck:
     """Size a stock position: risk (entry-stop) per share against the
     per-trade risk cap; then portfolio-level caps. With a first target the
     reward-to-risk floor is checked too (the committee's provisional sizing
     has none; the executor passes the thesis's). `risk_scale` below 1
     shrinks the risk budget: an earnings play inside the entry window is
-    sized at half."""
+    sized at half. `spendable_cash` caps the notional at cash that exists
+    (see `spendable_cash_usd`); None leaves the size to the rules alone."""
     checks: dict[str, dict] = {}
     ok = True
 
@@ -352,6 +375,24 @@ def check_shares_trade(
                     else f"<= {settings.max_notional_pct_per_trade}% x {scale:g} of equity notional"
                 ),
             )
+        if spendable_cash is not None:
+            # round DOWN to the three decimals Alpaca keeps, so qty x entry
+            # (the limit the order carries) cannot pass the cash
+            cash_qty = (
+                math.floor(spendable_cash / max(entry_price, 0.01) * 1000) / 1000
+                if settings.fractional_shares
+                else int(spendable_cash / max(entry_price, 0.01))
+            )
+            if cash_qty < max_qty:
+                max_qty = cash_qty
+                _check(
+                    checks,
+                    "cash_cap",
+                    True,
+                    f"capped to {max_qty} shares (${max_qty * entry_price:,.2f})",
+                    f"<= ${spendable_cash:,.2f} spendable cash",
+                    "cash less the fill allowance; a size under the floor is skipped",
+                )
         if max_qty <= 0:
             ok = _check(
                 checks, "size_nonzero", False, 0, "> 0 shares", "stop too far for the risk budget"

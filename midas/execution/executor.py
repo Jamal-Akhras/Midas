@@ -149,6 +149,7 @@ def execute_thesis(db: Session, thesis: TradeThesis, *, approved_by: str) -> Ord
             sector=sector,
             first_target=(float(thesis.targets[0]) if thesis.targets else None),
             risk_scale=0.5 if inside_window else 1.0,
+            spendable_cash=risk_engine.spendable_cash_usd(db),
         )
         # the engine already floors the size at MIN_SWING_NOTIONAL_USD; a
         # fraction of a share is a valid size (FRACTIONAL_SHARES)
