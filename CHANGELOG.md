@@ -7,6 +7,20 @@ not yet cut a release, so everything sits under Unreleased.
 ## [Unreleased]
 
 ### Added
+- The ledger records broker fees and credits distributions. Each monitor pass
+  deducts Alpaca's FEE activities from ledger cash once each (`cash.fee`,
+  keyed on the activity id; the first pass backfills them, which brings
+  ledger cash to the broker's figure). For every distribution with an
+  ex-date on or before today it credits per-share x the quantity held at the
+  close before the ex-date (from filled orders) to `paper_account.distributions_usd`,
+  a bucket that is not spendable cash (`cash.distribution`; Alpaca paper does
+  not simulate dividends, so SGOV's monthly payout showed as a loss). A
+  broker DIV activity for the same distribution is adopted into cash instead
+  (`cash.distribution_broker_credited`). One credit per symbol and ex-date,
+  enforced by the new `cash_income` table (migration `b3c1f0a7d2e4`, applied
+  at startup). Tradable equity sizes orders; the recorded equity curve
+  (`equity_points`) and the UI equity figure are total equity; `midas stats`
+  gains `income`. See ADR 0009.
 - `CORE_TREND_BAND_PCT` (default 1): a hysteresis band around the core trend
   average. A slice not held is entered only above average x (1 + b), a held
   slice is left only below average x (1 - b), and in between it keeps its

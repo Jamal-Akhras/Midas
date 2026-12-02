@@ -348,6 +348,7 @@ def build_state() -> dict:
             for p in open_pos
         )
         account["equity"] = round(account["cash"] + marked_value, 2)
+        account["total_equity"] = round(account["equity"] + account["distributions_usd"], 2)
         hb_row = db.get(SystemState, "monitor_heartbeat")
         heartbeat = None
         if hb_row and hb_row.value.get("at"):

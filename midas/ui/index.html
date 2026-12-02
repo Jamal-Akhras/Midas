@@ -382,7 +382,7 @@ function renderAll(){
 
   const upnl=s.positions.reduce((t,p)=>t+(p.unrealized_usd||0),0);
   $('kpis').innerHTML=
-    kpi('Equity',usd(s.account.equity),'cash '+usd(s.account.cash))+
+    kpi('Equity',usd(s.account.total_equity),'cash '+usd(s.account.cash)+(s.account.distributions_usd?' · income '+usd(s.account.distributions_usd):''))+
     kpi('Open P&L','<span class="'+cls(upnl)+'">'+sign(upnl)+'</span>',s.positions.length+' position(s)')+
     kpi('Realized today','<span class="'+cls(s.day_realized_pnl)+'">'+sign(s.day_realized_pnl)+'</span>','week '+sign(s.week_realized_pnl))+
     kpi('Premium at risk',usd(s.open_premium_usd),Math.round(s.open_premium_usd/(s.account.equity*s.risk_caps.max_total_premium_pct/100)*100||0)+'% of cap')+
