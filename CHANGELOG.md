@@ -255,6 +255,7 @@ not yet cut a release, so everything sits under Unreleased.
   research and audit layer.
 
 ### Fixed
+- Pinned by test that the yfinance bar fallback returns the last `days` bars (a 210-bar request gets 210, fewer for a new listing); the suspected calendar-day reading of `period="210d"` was checked against yfinance 1.5.1 and does not occur, so no code changed.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are

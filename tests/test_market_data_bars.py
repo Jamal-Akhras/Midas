@@ -66,3 +66,55 @@ def test_fewer_bars_than_requested_are_returned_as_is(monkeypatch):
     new = [_bar(f"2026-10-{d:02d}", 200 + d) for d in range(1, 4)]
     _fake_alpaca(monkeypatch, {"sip": [(new, None)]})
     assert len(market_data._alpaca_bars("EFA", days=60)) == 3
+
+
+class _BarsYF:
+    """yfinance as installed (1.5.1, probed 2026-12-02): period="Nd" returns the
+    last N trading BARS, not N calendar days, and fewer if the ticker has fewer."""
+
+    def __init__(self, available: int):
+        self.available = available
+        self.calls: list[dict] = []
+
+    def Ticker(self, ticker):  # noqa: N802 - mirrors yfinance
+        outer = self
+
+        class _T:
+            def history(self, period=None, auto_adjust=True, **kw):
+                import pandas as pd
+
+                outer.calls.append({"period": period, "auto_adjust": auto_adjust})
+                n = min(int(period.rstrip("d")), outer.available)
+                idx = pd.bdate_range(end="2026-12-01", periods=outer.available)[-n:]
+                close = [100.0 + i for i in range(len(idx))]
+                return pd.DataFrame(
+                    {"Open": close, "High": close, "Low": close, "Close": close, "Volume": 1000},
+                    index=idx,
+                )
+
+        return _T()
+
+
+def _yf_only(monkeypatch, yf):
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "openai_api_key", "x")
+    monkeypatch.setattr(settings, "alpaca_api_key", "")
+    monkeypatch.setattr(settings, "alpaca_api_secret", "")
+    monkeypatch.setattr(market_data, "_yf", lambda: yf)
+
+
+def test_the_yfinance_fallback_returns_210_bars_when_asked_for_210(monkeypatch):
+    yf = _BarsYF(available=400)
+    _yf_only(monkeypatch, yf)
+    res = market_data.get_daily_bars("SPY", 210, adjustment="all")
+    assert res.source == "yfinance" and len(res.data) == 210
+    assert yf.calls == [{"period": "210d", "auto_adjust": True}]
+    dates = [b["date"] for b in res.data]
+    assert dates == sorted(dates) and dates[-1] == "2026-12-01"  # most recent last
+    assert market_data.get_daily_bars("SPY", 210).data[-1]["date"] == "2026-12-01"
+    assert yf.calls[-1]["auto_adjust"] is False
+
+
+def test_the_yfinance_fallback_returns_what_there_is_for_a_new_listing(monkeypatch):
+    _yf_only(monkeypatch, _BarsYF(available=37))
+    assert len(market_data.get_daily_bars("NEWCO", 210).data) == 37
