@@ -35,6 +35,9 @@ def broker_on(monkeypatch):
     monkeypatch.setattr(settings, "alpaca_mirror_orders", True)
     monkeypatch.setattr(settings, "alpaca_api_key", "k")
     monkeypatch.setattr(settings, "alpaca_api_secret", "s")
+    monkeypatch.setattr(
+        settings, "core_enabled", False
+    )  # these tests are about income, not the core book
     monkeypatch.setattr(income, "fetch_fee_activities", lambda: [])
     monkeypatch.setattr(income, "fetch_div_activities", lambda: [])
     monkeypatch.setattr(income, "fetch_distributions", lambda symbols, start, end: [])

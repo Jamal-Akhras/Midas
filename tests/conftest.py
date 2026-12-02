@@ -154,3 +154,55 @@ def _pin_market_state(monkeypatch):
     # and positions of a few dozen dollars trimmed in half (tests/test_trim_floor.py
     # turns the remainder floor on)
     monkeypatch.setattr(_config.settings, "trim_min_remainder_usd", 0.0)
+    # a monitor pass reads these: the core book must run only where a test
+    # turns it on, whatever the operator's file says
+    monkeypatch.setattr(_config.settings, "core_enabled", False)
+    monkeypatch.setattr(_config.settings, "core_universe", "SPY,QQQ,EFA,GLD,IEF")
+    monkeypatch.setattr(_config.settings, "alpaca_api_key", "")
+    monkeypatch.setattr(_config.settings, "alpaca_api_secret", "")
+
+
+class NetworkBlocked(BaseException):
+    """Raised by the suite's network guard. A BaseException so that the
+    broad `except Exception` handlers around vendor calls cannot swallow it
+    and let a test pass while quietly going out to the internet."""
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """Any un-faked network call fails the test, naming the URL.
+
+    Tests that install their own fake (monkeypatch.setattr on httpx.get/post/
+    delete/request, on a module's httpx, or an httpx.MockTransport client)
+    replace these and keep working: the guard sits on the real verbs and on
+    the real socket transports only. The yfinance accessor returns nothing
+    unless a test installs a fake."""
+    import httpx
+
+    def blocked_verb(name):
+        def _blocked(url, *args, **kwargs):
+            raise NetworkBlocked(f"un-faked httpx.{name} to {url}")
+
+        return _blocked
+
+    for verb in ("get", "post", "delete", "put", "patch", "head", "request"):
+        if verb == "request":
+
+            def _request(method, url, *args, **kwargs):
+                raise NetworkBlocked(f"un-faked httpx.request {method} {url}")
+
+            monkeypatch.setattr(httpx, "request", _request)
+        else:
+            monkeypatch.setattr(httpx, verb, blocked_verb(verb))
+
+    def _sync(self, request):
+        raise NetworkBlocked(f"un-faked httpx transport request to {request.url}")
+
+    async def _async(self, request):
+        raise NetworkBlocked(f"un-faked httpx transport request to {request.url}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _sync)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _async)
+    from midas.tools import market_data
+
+    monkeypatch.setattr(market_data, "_yf", lambda: None)
