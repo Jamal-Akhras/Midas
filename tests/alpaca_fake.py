@@ -50,6 +50,7 @@ class FakeAlpaca:
         self.calls: list[tuple[str, str]] = []
         self.posted: list[dict] = []
         self.lookup_params: list[dict] = []
+        self.post_timeouts: list = []
 
     def install(self, monkeypatch):
         monkeypatch.setattr("time.sleep", lambda s: None)
@@ -67,6 +68,7 @@ class FakeAlpaca:
     def post(self, url, *, json=None, headers=None, timeout=None):
         self.calls.append(("POST", url))
         self.posted.append(json)
+        self.post_timeouts.append(timeout)
         item = _pick(self.post_script)
         if isinstance(item, Exception):
             raise item

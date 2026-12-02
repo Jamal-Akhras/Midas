@@ -315,9 +315,12 @@ not yet cut a release, so everything sits under Unreleased.
   restored. A 401 (bad or rotated keys) is retried and raises one `ops.alert`
   per pass; every 403 stays a terminal refusal (the body does not reliably
   separate authentication from buying power). Waits are bounded: per request
-  the sum of the connect, read, write and pool phases (7 s), at most 154 s per
-  order (237 s with an earlier unresolved order to settle) and 717 s per
-  rebalance, inside the 25-minute pass lock.
+  the sum of the connect, read, write and pool phases (7 s; 14 s for the order
+  POST itself), at most 161 s per order (244 s with an earlier unresolved order
+  to settle) and 724 s per rebalance, inside the 25-minute pass lock. A submit
+  whose outcome is unknown and whose lookup finds nothing yet is flagged
+  unresolved, not retried at once; the sweep (now first in the monitor pass,
+  least recently checked first) looks again.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are

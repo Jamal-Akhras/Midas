@@ -183,12 +183,13 @@ def test_a_gateway_error_on_submit_looks_the_order_up(db, monkeypatch):
     assert fake.verbs()[:2] == ["POST", "LOOKUP"]
 
 
-def test_a_gateway_error_with_no_such_order_is_transient(db, monkeypatch):
+def test_a_gateway_error_with_no_such_order_yet_is_unresolved_not_transient(db, monkeypatch):
     fake = FakeAlpaca(post=(502, "bad gateway")).install(monkeypatch)
     order = _order(db)
     pb.submit(db, order)
     assert fake.verbs().count("LOOKUP") == pb.LOOKUP_TRIES
-    assert pb.is_transient_rejection(order)
+    # the 502 may have followed an accepted order that registers a moment later
+    assert pb.is_unresolved(order) and not pb.is_transient_rejection(order)
 
 
 def test_a_gateway_error_whose_lookup_also_fails_is_unresolved(db, monkeypatch):
@@ -550,14 +551,6 @@ def test_the_sweep_does_nothing_without_broker_keys(db, monkeypatch):
     assert pb.sweep_unresolved(db) == {"checked": 0, "settled": 0}
 
 
-def test_the_monitor_pass_calls_the_sweep():
-    import inspect
-
-    from midas.scheduler import monitor
-
-    assert "sweep_unresolved" in inspect.getsource(monitor)
-
-
 # ---------- time bound, composed ----------
 
 
@@ -569,11 +562,112 @@ def test_the_composed_worst_case_stays_inside_the_pass_lock():
     one = pb.worst_case_order_with_resolver_s()  # resolver, then the order itself
     # rebuilt from the request-level constants, not read back from the figure
     request = pb.HTTP_CONNECT_S + pb.HTTP_READ_S + pb.HTTP_WRITE_S + pb.HTTP_POOL_S
+    submit = pb.HTTP_CONNECT_S + pb.SUBMIT_READ_S + pb.HTTP_WRITE_S + pb.HTTP_POOL_S
     lookup = pb.LOOKUP_TRIES * request + (pb.LOOKUP_TRIES - 1) * pb.LOOKUP_PAUSE_S
     settle = pb.SETTLE_TRIES * (2 * request + 1)
-    assert one == request + lookup + pb.POLL_TRIES * (1 + request) + settle + lookup + settle
+    assert one == submit + lookup + pb.POLL_TRIES * (1 + request) + settle + lookup + settle
+    assert (request, submit, one) == (7, 14, 244)
     # unbounded, six such orders would not fit comfortably; the wait budget is what fixes that
     assert 6 * one > 0.5 * lock
     assert core.worst_case_rebalance_wait_s(6) == core.REBALANCE_WAIT_BUDGET_S + one
     assert core.worst_case_rebalance_wait_s(6) < 0.6 * lock
     assert 0.3 * lock > pb.SWEEP_MAX_ORDERS * pb.RESOLVER_WORST_CASE_S
+
+
+# ---------- a slow submit that registers late ----------
+
+
+def test_a_slow_submit_is_given_ten_seconds_to_read_and_the_rest_three(db, monkeypatch):
+    fake = FakeAlpaca([FILLED]).install(monkeypatch)
+    pb._mirror_to_alpaca(_order(db))
+    assert fake.post_timeouts[0].read == 10
+    assert (fake.post_timeouts[0].connect, fake.post_timeouts[0].write) == (2, 1)
+
+
+def test_a_slow_submit_then_an_absent_lookup_is_unresolved_and_blocks_the_symbol(db, monkeypatch):
+    FakeAlpaca(post=httpx.ReadTimeout("slow"), lookup=(404, {})).install(monkeypatch)
+    first = _order(db)
+    pb.submit(db, first)
+    assert pb.is_unresolved(first) and not pb.is_transient_rejection(first)
+    assert first.risk_check["client_order_id"] == str(first.id)
+
+    # the order registers at the broker a moment later and fills
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "100"}
+    fake2 = FakeAlpaca([FILLED], lookup=(200, late)).install(monkeypatch)
+    second = _order(db)
+    pb.submit(db, second)
+    assert "POST" not in fake2.verbs()  # not bought twice
+    assert first.status == OrderStatus.filled and second.status == OrderStatus.rejected
+
+
+def test_the_sweep_clears_a_slow_submit_that_never_appears(db, monkeypatch):
+    FakeAlpaca(post=httpx.ReadTimeout("slow"), lookup=(404, {})).install(monkeypatch)
+    order = _order(db)
+    pb.submit(db, order)
+    assert pb.is_unresolved(order)
+    FakeAlpaca(lookup=(404, {})).install(monkeypatch)
+    assert pb.sweep_unresolved(db) == {"checked": 1, "settled": 1}
+    assert not pb.is_unresolved(order)
+
+
+def test_a_connect_failure_is_still_concluded_without_a_flag(db, monkeypatch):
+    FakeAlpaca(post=httpx.ConnectError("refused")).install(monkeypatch)
+    order = _order(db)
+    pb.submit(db, order)
+    assert pb.is_transient_rejection(order) and not pb.is_unresolved(order)
+
+
+# ---------- the sweep rotates ----------
+
+
+def test_the_sweep_checks_the_least_recently_checked_first(db, monkeypatch):
+    for n in range(pb.SWEEP_MAX_ORDERS + 1):
+        _unresolved(db, monkeypatch, ticker=f"T{n}")
+    fake = FakeAlpaca([NEW], lookup=(500, {})).install(monkeypatch)  # all stay unreadable
+    seen: list[set] = []
+    for _ in range(2):
+        before = len(fake.lookup_params)
+        pb.sweep_unresolved(db)
+        seen.append({p["client_order_id"] for p in fake.lookup_params[before:]})
+    assert len(seen[0]) == pb.SWEEP_MAX_ORDERS
+    assert len(seen[0] | seen[1]) == pb.SWEEP_MAX_ORDERS + 1  # the fourth was not starved
+
+
+# ---------- a late sell on a position closed another way ----------
+
+
+def test_a_late_sell_on_an_already_closed_position_alerts_and_does_not_close_it_again(
+    db, monkeypatch
+):
+    from midas.models import PositionStatus
+
+    FakeAlpaca([FILLED]).install(monkeypatch)
+    buy = _order(db)
+    pb.submit(db, buy)
+    thesis = db.get(TradeThesis, buy.thesis_id)
+    position = pb.apply_fill_to_position(db, buy, thesis)
+    FakeAlpaca([NEW], delete_raises=True).install(monkeypatch)
+    sell = Order(
+        thesis_id=thesis.id,
+        position_id=position.id,
+        side=OrderSide.sell,
+        instrument=Instrument.shares,
+        symbol="SPY",
+        qty=10,
+        reason=OrderReason.exit,
+        status=OrderStatus.approved,
+    )
+    db.add(sell)
+    db.flush()
+    pb.submit(db, sell)
+    assert pb.is_unresolved(sell)
+    position.qty, position.status = 0.0, PositionStatus.closed  # closed another way
+    cash0 = pb.get_account(db)["cash"]
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "101"}
+    FakeAlpaca(lookup=(200, late)).install(monkeypatch)
+    pb.sweep_unresolved(db)
+    assert sell.status == OrderStatus.filled
+    assert pb.get_account(db)["cash"] == pytest.approx(cash0 + 1010)  # the broker's cash changed
+    assert _events(db, "position.closed") == []
+    alerts = [a for a in _events(db, "ops.alert") if "DISAGREE" in a.summary]
+    assert len(alerts) == 1 and "already closed" in alerts[0].summary

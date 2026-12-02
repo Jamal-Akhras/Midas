@@ -2011,6 +2011,13 @@ def _run_monitor_pass(
                 record_event(db, event_type="pipeline.halted", summary=halt_reason)
         halted = halt is not None
         db.commit()  # marks, anchors and the halt are facts before any order work
+        try:
+            # orders the broker may have filled without our knowing are booked
+            # first, so a swing buy found here gets its stop in this pass
+            summary["unresolved_orders"] = paper_broker.sweep_unresolved(db)
+        except Exception:
+            logger.exception("unresolved-order sweep failed")
+        db.commit()
         session_open = market_session_open()
         summary["session_open"] = session_open
         regime = market_regime(db)
@@ -2150,7 +2157,6 @@ def _run_monitor_pass(
 
         if _s.alpaca_api_key and _s.alpaca_api_secret:
             try:
-                summary["unresolved_orders"] = paper_broker.sweep_unresolved(db)
                 summary["reconcile"] = paper_broker.reconcile_mirrored_orders(db)
             except Exception:
                 logger.exception("reconciliation failed")

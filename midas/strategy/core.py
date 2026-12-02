@@ -645,9 +645,11 @@ def execute_plan(db: Session, artifact_id: uuid.UUID, *, approved_by: str) -> Ex
     allocation = equity * settings.core_allocation_pct / 100.0
     report = ExecutionReport()
     started = time.monotonic()
+    deferred: list[str] = []
     for planned in plan.orders:
         if time.monotonic() - started > REBALANCE_WAIT_BUDGET_S:
             report.transient[planned.ticker] = "deferred: this pass's broker wait budget is spent"
+            deferred.append(planned.ticker)
             continue
         side = OrderSide.buy if planned.side == "buy" else OrderSide.sell
         holdings = core_holdings(db)
@@ -689,6 +691,16 @@ def execute_plan(db: Session, artifact_id: uuid.UUID, *, approved_by: str) -> Ex
         "rejected": report.rejected,
         "failed": report.failed,
     }
+    if deferred:
+        record_event(
+            db,
+            event_type="core.deferred",
+            summary=f"core rebalance: {len(deferred)} order(s) not started, the broker wait "
+            f"budget ({REBALANCE_WAIT_BUDGET_S:g}s) was spent: {', '.join(deferred)}; "
+            "retried on a later pass",
+            run_id=artifact.run_id,
+            payload={"deferred": deferred, "budget_s": REBALANCE_WAIT_BUDGET_S},
+        )
     record_event(
         db,
         event_type="core.executed",
@@ -698,7 +710,12 @@ def execute_plan(db: Session, artifact_id: uuid.UUID, *, approved_by: str) -> Ex
         run_id=artifact.run_id,
         subject_type="artifact",
         subject_id=artifact.id,
-        payload={"fills": report.fills, "rejected": report.rejected, "failed": report.failed},
+        payload={
+            "fills": report.fills,
+            "rejected": report.rejected,
+            "failed": report.failed,
+            "transient": report.transient,
+        },
     )
     db.flush()
     return report

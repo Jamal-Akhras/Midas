@@ -445,3 +445,9 @@ def test_a_rebalance_stops_starting_orders_once_its_wait_budget_is_spent(db, mon
     assert result["status"] == "failed" and result["retry"] is True
     assert len(core.core_positions(db)) == 1  # one order placed, the rest deferred
     assert core.rebalance_due(db)
+    deferred = _events(db, "core.deferred")
+    assert len(deferred) == 1 and len(deferred[0].payload["deferred"]) == 2
+    assert all(t in deferred[0].summary for t in deferred[0].payload["deferred"])
+    assert "wait budget" in deferred[0].summary
+    executed = _events(db, "core.executed")[0]
+    assert set(executed.payload["transient"]) == set(deferred[0].payload["deferred"])

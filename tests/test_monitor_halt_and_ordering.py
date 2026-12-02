@@ -415,3 +415,46 @@ def test_post_cycle_entries_obey_the_regime_gate(factory, demo_router, monkeypat
     monitor.run_monitor_once(factory, demo_router)
     assert "auto_cycle" in calls and "entries" not in calls
     assert executed == []
+
+
+# ---- unresolved-order sweep ----
+
+
+def test_the_sweep_runs_before_the_standing_stop_sync(factory, demo_router, monkeypatch):
+    calls: list[str] = []
+    _no_llm_work(monkeypatch, calls)
+    monkeypatch.setattr(monitor, "execute_approved_theses", _recorder(calls, "entries", 0))
+    real_sweep = paper_broker.sweep_unresolved
+    monkeypatch.setattr(
+        paper_broker, "sweep_unresolved", lambda db: calls.append("sweep") or real_sweep(db)
+    )
+    real_sync = paper_broker.sync_standing_stops
+    monkeypatch.setattr(
+        paper_broker,
+        "sync_standing_stops",
+        lambda db: calls.append("standing_stops") or real_sync(db),
+    )
+    with factory() as db:
+        paper_broker.set_account(db, cash=1_000.0, equity=1_000.0)
+        db.commit()
+    _quote(monkeypatch, 100.0)
+    monitor.run_monitor_once(factory, demo_router)
+    assert calls.count("sweep") == 1
+    assert calls.index("sweep") < calls.index("standing_stops")
+    assert calls.index("sweep") < calls.index("entries")
+
+
+def test_a_failing_sweep_does_not_stop_the_pass(factory, demo_router, monkeypatch):
+    calls: list[str] = []
+    _no_llm_work(monkeypatch, calls)
+
+    def boom(db):
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(paper_broker, "sweep_unresolved", boom)
+    with factory() as db:
+        paper_broker.set_account(db, cash=1_000.0, equity=1_000.0)
+        db.commit()
+    _quote(monkeypatch, 100.0)
+    summary = monitor.run_monitor_once(factory, demo_router)
+    assert "standing_stops" in summary

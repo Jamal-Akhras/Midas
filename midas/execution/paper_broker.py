@@ -296,7 +296,7 @@ _DEAD_STATUSES = ("canceled", "expired", "rejected", "done_for_day")
 # stop-breach exits that run after it. httpx applies a float timeout PER PHASE
 # (connect, write, read, pool), so one request can take the SUM of the phases,
 # not one timeout; REQUEST_WORST_S is that sum. Worst case for ONE order, every
-# wait hit: submit 1 request + lookup (3 requests, 2 pauses of 1 s) + poll
+# wait hit: submit (SUBMIT_WORST_S) + lookup (3 requests, 2 pauses of 1 s) + poll
 # (8 x (1 s sleep + 1 request)) + settle (4 x (delete + read + 1 s sleep)).
 # Resolving an earlier unresolved order in the same symbol first adds a lookup
 # and a settle (RESOLVER_WORST_CASE_S). core.REBALANCE_WAIT_BUDGET_S stops a
@@ -304,9 +304,11 @@ _DEAD_STATUSES = ("canceled", "expired", "rejected", "done_for_day")
 # keeps a whole rebalance inside the lock (see worst_case_rebalance_wait_s).
 HTTP_CONNECT_S = 2
 HTTP_READ_S = 3
+SUBMIT_READ_S = 10  # the order POST itself is allowed to be slow
 HTTP_WRITE_S = 1
 HTTP_POOL_S = 1
 REQUEST_WORST_S = HTTP_CONNECT_S + HTTP_READ_S + HTTP_WRITE_S + HTTP_POOL_S
+SUBMIT_WORST_S = HTTP_CONNECT_S + SUBMIT_READ_S + HTTP_WRITE_S + HTTP_POOL_S
 LOOKUP_TRIES = 3
 LOOKUP_PAUSE_S = 1
 POLL_TRIES = 8  # one second apart: the 8-second wait for a fill
@@ -315,7 +317,7 @@ LOOKUP_WORST_CASE_S = LOOKUP_TRIES * REQUEST_WORST_S + (LOOKUP_TRIES - 1) * LOOK
 SETTLE_WORST_CASE_S = SETTLE_TRIES * (2 * REQUEST_WORST_S + 1)
 RESOLVER_WORST_CASE_S = LOOKUP_WORST_CASE_S + SETTLE_WORST_CASE_S
 WORST_CASE_ORDER_WAIT_S = (
-    REQUEST_WORST_S + LOOKUP_WORST_CASE_S + POLL_TRIES * (1 + REQUEST_WORST_S) + SETTLE_WORST_CASE_S
+    SUBMIT_WORST_S + LOOKUP_WORST_CASE_S + POLL_TRIES * (1 + REQUEST_WORST_S) + SETTLE_WORST_CASE_S
 )
 SWEEP_MAX_ORDERS = 3  # unresolved orders one monitor pass will look at
 
@@ -324,12 +326,10 @@ def worst_case_order_with_resolver_s() -> int:
     return WORST_CASE_ORDER_WAIT_S + RESOLVER_WORST_CASE_S
 
 
-def _timeout():
+def _timeout(read_s: float = HTTP_READ_S):
     import httpx
 
-    return httpx.Timeout(
-        connect=HTTP_CONNECT_S, read=HTTP_READ_S, write=HTTP_WRITE_S, pool=HTTP_POOL_S
-    )
+    return httpx.Timeout(connect=HTTP_CONNECT_S, read=read_s, write=HTTP_WRITE_S, pool=HTTP_POOL_S)
 
 
 def _broker_time(value) -> "datetime | None":
@@ -395,12 +395,26 @@ def _lookup_alpaca_id(base: str, client_order_id: str) -> str | None:
     return None if o is None else str(o["id"])
 
 
+def _lookup_after_unknown_submit(base: str, client_order_id: str) -> str:
+    """The Alpaca id of an order whose submit may have been received. A 404
+    here does NOT mean the order does not exist: a slow submit can register
+    after the lookups, so 'absent' is unresolved, flagged so that the guard
+    and the sweep look again (a later 404 clears it)."""
+    alpaca_id = _lookup_alpaca_id(base, client_order_id)
+    if alpaca_id is None:
+        raise BrokerOrderUnresolved(
+            f"{client_order_id}: submit outcome unknown and the order is not visible yet"
+        )
+    return alpaca_id
+
+
 def _submit_order(base: str, payload: dict, client_order_id: str) -> str | None:
     """POST the order and return its Alpaca id, or None when Alpaca holds
     nothing for it. Where the request may have reached Alpaca (read timeout,
     5xx, a 2xx without a parsable id) the order is looked up by client id
     before concluding anything: a gateway error can follow an accepted order.
-    A request that provably never left (connect error) and a 429 need no
+    An 'absent' lookup after such an unknown outcome is still unresolved. A
+    request that provably never left (connect error) and a 429 need no
     lookup. A 401 raises BrokerAuthFailed (bad keys: retried and alerted, not a
     refusal of the order). Other 4xx, 403 included, raise BrokerOrderRejected:
     Alpaca's 403 body is a buying-power refusal, and nothing in it reliably
@@ -409,20 +423,23 @@ def _submit_order(base: str, payload: dict, client_order_id: str) -> str | None:
 
     try:
         r = httpx.post(
-            f"{base}/v2/orders", json=payload, headers=_alpaca_headers(), timeout=_timeout()
+            f"{base}/v2/orders",
+            json=payload,
+            headers=_alpaca_headers(),
+            timeout=_timeout(SUBMIT_READ_S),
         )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         logger.warning("alpaca mirror submit not sent: %s", type(exc).__name__)
         return None
     except Exception as exc:
         logger.warning("alpaca mirror submit failed: %s", type(exc).__name__)
-        return _lookup_alpaca_id(base, client_order_id)
+        return _lookup_after_unknown_submit(base, client_order_id)
     if r.status_code in (200, 201):
         try:
             return str(r.json()["id"])
         except Exception:
             logger.warning("alpaca mirror submit: unparsable 2xx body")
-            return _lookup_alpaca_id(base, client_order_id)
+            return _lookup_after_unknown_submit(base, client_order_id)
     logger.warning("alpaca mirror rejected (%s): %s", r.status_code, r.text[:200])
     if r.status_code == 429:
         return None  # rate limited: the order was not processed
@@ -430,7 +447,7 @@ def _submit_order(base: str, payload: dict, client_order_id: str) -> str | None:
         raise BrokerAuthFailed(f"alpaca refused the credentials (401): {r.text[:120]}")
     if 400 <= r.status_code < 500 and r.status_code != 408:
         raise BrokerOrderRejected(f"alpaca refused the order ({r.status_code}): {r.text[:120]}")
-    return _lookup_alpaca_id(base, client_order_id)
+    return _lookup_after_unknown_submit(base, client_order_id)
 
 
 def _cancel_and_settle(base: str, alpaca_id: str) -> tuple[float, str, float] | None:
@@ -1041,6 +1058,25 @@ def _settle_one(db: Session, old: Order, base: str) -> str | None:
         filled_at=filled_at,
     )
     thesis = db.get(TradeThesis, old.thesis_id)
+    held = db.get(Position, old.position_id) if old.position_id else None
+    if (
+        old.side == OrderSide.sell
+        and held is not None
+        and (held.status == PositionStatus.closed or held.qty <= 1e-9)
+    ):
+        # the broker sold shares the ledger had already booked out another way:
+        # the cash is real, so it stays booked, but the position cannot be
+        # closed twice - a person has to look at which book is right
+        record_event(
+            db,
+            event_type="ops.alert",
+            summary=f"{old.symbol}: LEDGER AND BROKER DISAGREE - a late sell of {filled_qty:g} "
+            f"filled at {price} but position {held.id} was already closed; the proceeds are "
+            "booked, the position is not touched; check the account by hand",
+            subject_type="position",
+            subject_id=held.id,
+        )
+        return f"late sell of order {old.id} booked against an already-closed position"
     if thesis is not None:
         position = apply_fill_to_position(db, old, thesis)
         position.book = thesis.book
@@ -1094,8 +1130,12 @@ def sweep_unresolved(db: Session) -> dict[str, int]:
     from midas.config import settings
 
     checked = settled = 0
-    for old in _unresolved_orders(db, None, None)[:SWEEP_MAX_ORDERS]:
+    flagged = _unresolved_orders(db, None, None)
+    # least recently checked first, so a few unreadable orders cannot starve the rest
+    flagged.sort(key=lambda o: str((o.risk_check or {}).get("last_checked_at", "")))
+    for old in flagged[:SWEEP_MAX_ORDERS]:
         checked += 1
+        old.risk_check = {**(old.risk_check or {}), "last_checked_at": utcnow().isoformat()}
         try:
             _settle_one(db, old, settings.alpaca_paper_base_url)
         except Exception:  # one bad order must not stop the pass or the reconciliation after it
