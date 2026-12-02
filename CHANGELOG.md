@@ -273,6 +273,14 @@ not yet cut a release, so everything sits under Unreleased.
   `cash_cap` reason.
 - The committee is quoted the swing room the cycle gate uses
   (`risk.engine.swing_room_usd`, capped by cash), not 60% of equity.
+- Cached prompt tokens are priced at the cached rate. OpenAI counts them
+  inside `prompt_tokens` and bills them lower, but Midas charged every
+  prompt token at the full rate, so each cache hit overstated cost (45% on a
+  2,560-of-2,728 hit), tripped the daily cap early and raised false
+  `cost.divergence` alerts. `routing.yaml` takes an optional `price_cached_in`
+  (set for gpt-4o and gpt-4o-mini); the count is kept in the call's
+  `router_decision.cached_tokens_in`. `routing.yaml` feeds the strategy
+  fingerprint, so deploying this restarts the evidence clock.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are

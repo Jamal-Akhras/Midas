@@ -67,9 +67,18 @@ class ModelRouter:
 
     # ---------- pricing / candidates ----------
 
-    def _price(self, model: str, tokens_in: int, tokens_out: int) -> float:
+    def _price(self, model: str, tokens_in: int, tokens_out: int, cached_in: int = 0) -> float:
+        """USD for one call. tokens_in is the whole prompt; cached_in of it
+        was served from the vendor's cache and bills at price_cached_in (a
+        model without one bills them at price_in)."""
         m = self.models[model]
-        return (tokens_in * m["price_in"] + tokens_out * m["price_out"]) / 1_000_000
+        cached_in = max(0, min(cached_in, tokens_in))
+        cached_rate = m.get("price_cached_in", m["price_in"])
+        return (
+            (tokens_in - cached_in) * m["price_in"]
+            + cached_in * cached_rate
+            + tokens_out * m["price_out"]
+        ) / 1_000_000
 
     def _estimate(self, model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> float:
         est_in = (len(system_prompt) + len(user_prompt)) // 4
@@ -110,7 +119,9 @@ class ModelRouter:
         parse_ok: bool,
         decision: dict[str, Any],
     ) -> float:
-        cost = self._price(resp.model, resp.tokens_in, resp.tokens_out)
+        cost = self._price(resp.model, resp.tokens_in, resp.tokens_out, resp.cached_tokens_in)
+        # no column for it (and no migration): the audit row keeps the count
+        decision = {**decision, "cached_tokens_in": resp.cached_tokens_in}
         event = CostEvent(
             run_id=run_id,
             agent_slug=agent_slug or "",

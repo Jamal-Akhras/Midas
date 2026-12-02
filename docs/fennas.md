@@ -93,6 +93,11 @@ It does nothing for returns. It is a safety and accountability layer.
 - `cost.divergence` audit events when the gateway's charge and the
   `routing.yaml` estimate differ by more than 25%: one of the two price
   tables is wrong, and the trail says which call exposed it.
+- Cached prompt tokens (`usage.prompt_tokens_details.cached_tokens`, part of
+  `prompt_tokens`) are priced at the model's optional `price_cached_in` in
+  `routing.yaml`, falling back to `price_in`. `cost_events.tokens_in` stays
+  the total prompt; the cached count is `router_decision.cached_tokens_in`
+  on the call's `model_calls` row.
 - Over-budget refusals arrive as HTTP 429 in the vendor's own error
   shape. The router treats them as a `ProviderError`, falls through to
   the next candidate (which, behind the same tenant, is also refused),

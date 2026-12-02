@@ -2,6 +2,7 @@
 
 import json
 import time
+from typing import Any
 
 import httpx
 
@@ -101,16 +102,30 @@ class OpenAIProvider:
             for c in msg.get("tool_calls") or []
         ]
         usage = data.get("usage", {})
+        prompt_tokens = usage.get("prompt_tokens", 0)
         return ModelResponse(
             provider=self.name,
             model=model,
             text=msg.get("content") or "",
             tool_calls=tool_calls,
-            tokens_in=usage.get("prompt_tokens", 0),
+            tokens_in=prompt_tokens,
             tokens_out=usage.get("completion_tokens", 0),
+            cached_tokens_in=_cached_tokens(usage, prompt_tokens),
             latency_ms=int((time.monotonic() - start) * 1000),
             gateway_cost_usd=gateway_cost(resp.headers),
         )
+
+
+def _cached_tokens(usage: dict, prompt_tokens: Any) -> int:
+    """usage.prompt_tokens_details.cached_tokens, which is part of
+    prompt_tokens. Absent, null or malformed is 0; never more than the prompt."""
+    details = usage.get("prompt_tokens_details")
+    raw = details.get("cached_tokens") if isinstance(details, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or raw != raw:
+        return 0
+    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int | float):
+        return 0
+    return max(0, min(int(raw), int(prompt_tokens)))
 
 
 def _json_or_empty(raw: str) -> dict:

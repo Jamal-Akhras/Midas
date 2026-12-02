@@ -32,6 +32,12 @@ class ModelResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tokens_in: int = 0
     tokens_out: int = 0
+    # Of tokens_in, how many the vendor served from its prompt cache and
+    # billed at a lower rate (included in tokens_in, never added to it).
+    # Only the OpenAI provider reports it; Anthropic (cache_read_input_tokens,
+    # which is NOT included in input_tokens) and Gemini (cachedContentTokenCount)
+    # would map here once their cache accounting is added.
+    cached_tokens_in: int = 0
     latency_ms: int = 0
     # What an LLM gateway in front of the vendor charged for the call (the
     # X-Fennas-Cost header), when one is configured. A second, independent
