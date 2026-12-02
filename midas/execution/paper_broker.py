@@ -7,6 +7,8 @@ the real-order code path does not exist until the L3 statistical bar is met.
 """
 
 import logging
+import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -276,6 +278,12 @@ class BrokerOrderUnresolved(Exception):
         self.alpaca_id = alpaca_id
 
 
+class BrokerAuthFailed(Exception):
+    """Alpaca answered 401: the keys are wrong or rotated. Nothing was
+    placed, nothing about the order is wrong, and every order will fail the
+    same way until an operator fixes the keys."""
+
+
 class BrokerOrderRejected(Exception):
     """Alpaca refused the order outright (a 4xx other than 408/429): nothing
     is held at the broker and retrying the same order will not change it."""
@@ -283,23 +291,61 @@ class BrokerOrderRejected(Exception):
 
 _DEAD_STATUSES = ("canceled", "expired", "rejected", "done_for_day")
 
-# Every wait on the mirror path is bounded by these constants so that a full
+# Every wait on the mirror path is bounded by these constants so that a
 # rebalance cannot outlast the monitor's pass lock (25 minutes) and delay the
-# stop-breach exits that run after it. Worst case for ONE order, all waits
-# hit: submit 4 + lookup (3 x 4 + 2 x 1 pauses = 14) + poll (8 x (1 + 4) = 40)
-# + settle (4 x (4 + 4 + 1) = 36) = 94 seconds; see WORST_CASE_ORDER_WAIT_S.
-HTTP_TIMEOUT_S = 4
+# stop-breach exits that run after it. httpx applies a float timeout PER PHASE
+# (connect, write, read, pool), so one request can take the SUM of the phases,
+# not one timeout; REQUEST_WORST_S is that sum. Worst case for ONE order, every
+# wait hit: submit 1 request + lookup (3 requests, 2 pauses of 1 s) + poll
+# (8 x (1 s sleep + 1 request)) + settle (4 x (delete + read + 1 s sleep)).
+# Resolving an earlier unresolved order in the same symbol first adds a lookup
+# and a settle (RESOLVER_WORST_CASE_S). core.REBALANCE_WAIT_BUDGET_S stops a
+# rebalance starting new orders once it has waited long enough, which is what
+# keeps a whole rebalance inside the lock (see worst_case_rebalance_wait_s).
+HTTP_CONNECT_S = 2
+HTTP_READ_S = 3
+HTTP_WRITE_S = 1
+HTTP_POOL_S = 1
+REQUEST_WORST_S = HTTP_CONNECT_S + HTTP_READ_S + HTTP_WRITE_S + HTTP_POOL_S
 LOOKUP_TRIES = 3
 LOOKUP_PAUSE_S = 1
 POLL_TRIES = 8  # one second apart: the 8-second wait for a fill
 SETTLE_TRIES = 4
+LOOKUP_WORST_CASE_S = LOOKUP_TRIES * REQUEST_WORST_S + (LOOKUP_TRIES - 1) * LOOKUP_PAUSE_S
+SETTLE_WORST_CASE_S = SETTLE_TRIES * (2 * REQUEST_WORST_S + 1)
+RESOLVER_WORST_CASE_S = LOOKUP_WORST_CASE_S + SETTLE_WORST_CASE_S
 WORST_CASE_ORDER_WAIT_S = (
-    HTTP_TIMEOUT_S
-    + LOOKUP_TRIES * HTTP_TIMEOUT_S
-    + (LOOKUP_TRIES - 1) * LOOKUP_PAUSE_S
-    + POLL_TRIES * (1 + HTTP_TIMEOUT_S)
-    + SETTLE_TRIES * (2 * HTTP_TIMEOUT_S + 1)
+    REQUEST_WORST_S + LOOKUP_WORST_CASE_S + POLL_TRIES * (1 + REQUEST_WORST_S) + SETTLE_WORST_CASE_S
 )
+SWEEP_MAX_ORDERS = 3  # unresolved orders one monitor pass will look at
+
+
+def worst_case_order_with_resolver_s() -> int:
+    return WORST_CASE_ORDER_WAIT_S + RESOLVER_WORST_CASE_S
+
+
+def _timeout():
+    import httpx
+
+    return httpx.Timeout(
+        connect=HTTP_CONNECT_S, read=HTTP_READ_S, write=HTTP_WRITE_S, pool=HTTP_POOL_S
+    )
+
+
+def _broker_time(value) -> "datetime | None":
+    """Alpaca's RFC 3339 timestamp (nanosecond fractions, Z suffix) as an
+    aware UTC datetime, or None when absent or unparsable."""
+    import re as _re
+    from datetime import UTC, datetime
+
+    if not value or not isinstance(value, str):
+        return None
+    text = _re.sub(r"(\.\d{6})\d+", r"\1", value.strip().replace("Z", "+00:00"))
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _fill_of(o: dict, alpaca_id: str) -> tuple[float, str, float] | None:
@@ -329,7 +375,7 @@ def _lookup_order(base: str, client_order_id: str) -> dict | None:
                 f"{base}/v2/orders:by_client_order_id",
                 params={"client_order_id": client_order_id},
                 headers=_alpaca_headers(),
-                timeout=HTTP_TIMEOUT_S,
+                timeout=_timeout(),
             )
             if r.status_code == 200:
                 return dict(r.json())
@@ -355,12 +401,15 @@ def _submit_order(base: str, payload: dict, client_order_id: str) -> str | None:
     5xx, a 2xx without a parsable id) the order is looked up by client id
     before concluding anything: a gateway error can follow an accepted order.
     A request that provably never left (connect error) and a 429 need no
-    lookup. Other 4xx raise BrokerOrderRejected."""
+    lookup. A 401 raises BrokerAuthFailed (bad keys: retried and alerted, not a
+    refusal of the order). Other 4xx, 403 included, raise BrokerOrderRejected:
+    Alpaca's 403 body is a buying-power refusal, and nothing in it reliably
+    separates an authentication 403, so every 403 is terminal."""
     import httpx
 
     try:
         r = httpx.post(
-            f"{base}/v2/orders", json=payload, headers=_alpaca_headers(), timeout=HTTP_TIMEOUT_S
+            f"{base}/v2/orders", json=payload, headers=_alpaca_headers(), timeout=_timeout()
         )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         logger.warning("alpaca mirror submit not sent: %s", type(exc).__name__)
@@ -377,6 +426,8 @@ def _submit_order(base: str, payload: dict, client_order_id: str) -> str | None:
     logger.warning("alpaca mirror rejected (%s): %s", r.status_code, r.text[:200])
     if r.status_code == 429:
         return None  # rate limited: the order was not processed
+    if r.status_code == 401:
+        raise BrokerAuthFailed(f"alpaca refused the credentials (401): {r.text[:120]}")
     if 400 <= r.status_code < 500 and r.status_code != 408:
         raise BrokerOrderRejected(f"alpaca refused the order ({r.status_code}): {r.text[:120]}")
     return _lookup_alpaca_id(base, client_order_id)
@@ -401,13 +452,13 @@ def _cancel_and_settle(base: str, alpaca_id: str) -> tuple[float, str, float] | 
                 httpx.delete(
                     f"{base}/v2/orders/{alpaca_id}",
                     headers=_alpaca_headers(),
-                    timeout=HTTP_TIMEOUT_S,
+                    timeout=_timeout(),
                 )
             except Exception as exc:  # the read below decides whether it is still live
                 logger.warning("alpaca cancel failed: %s", type(exc).__name__)
         try:
             o = httpx.get(
-                f"{base}/v2/orders/{alpaca_id}", headers=_alpaca_headers(), timeout=HTTP_TIMEOUT_S
+                f"{base}/v2/orders/{alpaca_id}", headers=_alpaca_headers(), timeout=_timeout()
             ).json()
         except Exception as exc:
             logger.warning("alpaca order read failed: %s", type(exc).__name__)
@@ -466,7 +517,7 @@ def _mirror_to_alpaca(order: Order) -> tuple[float, str, float] | None:
         for _ in range(POLL_TRIES):
             _time.sleep(1)
             o = httpx.get(
-                f"{base}/v2/orders/{alpaca_id}", headers=_alpaca_headers(), timeout=HTTP_TIMEOUT_S
+                f"{base}/v2/orders/{alpaca_id}", headers=_alpaca_headers(), timeout=_timeout()
             ).json()
             status = o.get("status")
             if status == "filled":
@@ -830,6 +881,14 @@ def _mark_unresolved(order: Order, alpaca_id: str) -> None:
         order.alpaca_order_id = alpaca_id
 
 
+BLOCKED_KEY = "blocked_by_unresolved"
+
+
+def is_blocked_by_unresolved(order: Order) -> bool:
+    """Not placed because an earlier order in the symbol may still be live."""
+    return order.status == OrderStatus.rejected and bool((order.risk_check or {}).get(BLOCKED_KEY))
+
+
 def is_unresolved(order: Order) -> bool:
     return order.status == OrderStatus.rejected and bool(
         (order.risk_check or {}).get(UNRESOLVED_KEY)
@@ -861,14 +920,17 @@ def _book_fill(
     alpaca_id: str | None,
     requested_qty: float,
     multiplier: int = 1,
+    filled_at: "datetime | None" = None,
 ) -> None:
     """Mark an order filled at `price` for `order.qty`, move the paper cash
-    and write the audit event. Position booking stays with the caller."""
+    and write the audit event. `filled_at` is the broker's own time for a fill
+    booked after the fact; an immediate fill is stamped now. Position booking
+    stays with the caller."""
     account = get_account(db)
     notional = price * order.qty * multiplier
     order.status = OrderStatus.filled
     order.filled_price = price
-    order.filled_at = utcnow()
+    order.filled_at = filled_at or utcnow()
     cash = account["cash"] + (-notional if order.side == OrderSide.buy else notional) - fee
     set_account(db, cash=cash, equity=account["equity"])  # equity refreshed by marks
     record_event(
@@ -890,88 +952,158 @@ def _book_fill(
     )
 
 
-def _resolve_unresolved(db: Session, order: Order) -> str | None:
-    """Before `order` goes out, settle every earlier unresolved order in the
-    same symbol by asking the broker (by client order id) what became of it.
-    Filled (fully or partly): booked into the ledger like a normal fill, flag
-    cleared. Dead with no fill, or never seen by Alpaca: flag cleared. Still
-    live (cancelled here, bounded) or unreadable: flag kept. Returns None when
-    the symbol is clear to trade, else why `order` must not be placed this
-    pass (a booked late fill also stops it: the plan is now stale)."""
+AUTH_ALERT_WINDOW_MINUTES = 15  # one alert per monitor pass, not per order
+
+
+def _alert_auth_once(db: Session, order: Order, cause: str) -> None:
+    from datetime import timedelta
+
     from sqlalchemy import select
 
-    if order.instrument != Instrument.shares or not _mirror_configured():
-        return None
-    from midas.config import settings
+    from midas.models import AuditEvent
 
-    base = settings.alpaca_paper_base_url
-    old_orders = [
-        o
-        for o in db.scalars(
-            select(Order).where(
-                Order.symbol == order.symbol,
-                Order.status == OrderStatus.rejected,
-                Order.id != order.id,
-            )
+    summary = f"Alpaca credentials rejected (401); orders are not being placed: {cause[:120]}"
+    since = utcnow() - timedelta(minutes=AUTH_ALERT_WINDOW_MINUTES)
+    recent = db.scalar(
+        select(AuditEvent.id).where(
+            AuditEvent.event_type == "ops.alert",
+            AuditEvent.summary == summary,
+            AuditEvent.created_at >= since,
         )
-        if is_unresolved(o)
-    ]
-    reason: str | None = None
-    for old in old_orders:
-        try:
-            record = _lookup_order(base, str(old.id))
-            fill = None
-            if record is not None:
-                alpaca_id = str(record["id"])
-                status = record.get("status")
-                if status == "filled" or status in _DEAD_STATUSES:
-                    fill = _fill_of(record, alpaca_id)
-                else:  # still live at the broker: cancel it and read the result
-                    fill = _cancel_and_settle(base, alpaca_id)
-        except BrokerOrderUnresolved as exc:
-            logger.warning("%s: unresolved order %s still unknown: %s", old.symbol, old.id, exc)
-            reason = f"earlier order {old.id} is still unresolved at the broker"
-            continue
-        old.risk_check = {k: v for k, v in (old.risk_check or {}).items() if k != UNRESOLVED_KEY}
-        if fill is None:
-            record_event(
-                db,
-                event_type="order.unresolved_cleared",
-                summary=f"{old.symbol}: earlier unresolved order {old.id} ended with no fill",
-                subject_type="order",
-                subject_id=old.id,
-            )
-            continue
-        price, alpaca_id, filled_qty = fill
-        requested = old.qty
-        old.qty = filled_qty
-        old.broker = Broker.alpaca_paper
-        old.alpaca_order_id = alpaca_id
-        _book_fill(
-            db,
-            old,
-            price=price,
-            fee=0.0,
-            fill_source="alpaca_paper",
-            alpaca_id=alpaca_id,
-            requested_qty=requested,
-        )
-        thesis = db.get(TradeThesis, old.thesis_id)
-        if thesis is not None:
-            position = apply_fill_to_position(db, old, thesis)
-            position.book = thesis.book
-            if thesis.status == ThesisStatus.approved:
-                thesis.status = ThesisStatus.executed
+    )
+    if recent is None:
         record_event(
             db,
             event_type="ops.alert",
-            summary=f"{old.symbol}: earlier unresolved {old.side.value} {filled_qty:g} "
-            f"filled at the broker after all; booked at {price}",
+            summary=summary,
+            subject_type="order",
+            subject_id=order.id,
+        )
+
+
+def _unresolved_orders(db: Session, symbol: str | None, exclude: uuid.UUID | None) -> list[Order]:
+    from sqlalchemy import select
+
+    query = select(Order).where(Order.status == OrderStatus.rejected)
+    if symbol is not None:
+        query = query.where(Order.symbol == symbol)
+    if exclude is not None:
+        query = query.where(Order.id != exclude)
+    return [o for o in db.scalars(query.order_by(Order.created_at)) if is_unresolved(o)]
+
+
+def _settle_one(db: Session, old: Order, base: str) -> str | None:
+    """Ask the broker what became of one unresolved order. Filled (fully or
+    partly): booked like a normal fill, at the broker's own fill time, flag
+    cleared. Dead with no fill, or never seen by Alpaca: flag cleared. Still
+    live: cancelled and read, bounded. Unreadable: flag kept. Returns None
+    when the order is settled, else why it is not."""
+    from midas.models import CORE_BOOK
+
+    filled_at = None
+    try:
+        record = _lookup_order(base, str(old.id))
+        fill = None
+        if record is not None:
+            alpaca_id = str(record["id"])
+            status = record.get("status")
+            if status == "filled" or status in _DEAD_STATUSES:
+                fill = _fill_of(record, alpaca_id)
+                filled_at = _broker_time(record.get("filled_at"))
+            else:  # still live at the broker: cancel it and read the result
+                fill = _cancel_and_settle(base, alpaca_id)  # filled just now
+    except BrokerOrderUnresolved as exc:
+        logger.warning("%s: unresolved order %s still unknown: %s", old.symbol, old.id, exc)
+        return f"earlier order {old.id} is still unresolved at the broker"
+    old.risk_check = {k: v for k, v in (old.risk_check or {}).items() if k != UNRESOLVED_KEY}
+    if fill is None:
+        record_event(
+            db,
+            event_type="order.unresolved_cleared",
+            summary=f"{old.symbol}: earlier unresolved order {old.id} ended with no fill",
             subject_type="order",
             subject_id=old.id,
         )
-        reason = reason or f"late fill of order {old.id} booked; the plan is stale"
-    return reason
+        return None
+    price, alpaca_id, filled_qty = fill
+    requested = old.qty
+    old.qty = filled_qty
+    old.broker = Broker.alpaca_paper
+    old.alpaca_order_id = alpaca_id
+    _book_fill(
+        db,
+        old,
+        price=price,
+        fee=0.0,
+        fill_source="alpaca_paper",
+        alpaca_id=alpaca_id,
+        requested_qty=requested,
+        filled_at=filled_at,
+    )
+    thesis = db.get(TradeThesis, old.thesis_id)
+    if thesis is not None:
+        position = apply_fill_to_position(db, old, thesis)
+        position.book = thesis.book
+        # leave the thesis where a normally filled buy would: a core thesis
+        # whose first buy looked unfilled was rejected (so nothing retries
+        # it), and it must not stay rejected under a position that exists
+        if old.side == OrderSide.buy and (
+            thesis.status == ThesisStatus.approved
+            or (thesis.status == ThesisStatus.rejected and thesis.book == CORE_BOOK)
+        ):
+            thesis.status = ThesisStatus.executed
+    record_event(
+        db,
+        event_type="ops.alert",
+        summary=f"{old.symbol}: earlier unresolved {old.side.value} {filled_qty:g} "
+        f"filled at the broker after all; booked at {price}",
+        subject_type="order",
+        subject_id=old.id,
+    )
+    return f"late fill of order {old.id} booked; the plan is stale"
+
+
+def _resolve_unresolved(db: Session, order: Order) -> tuple[str | None, bool]:
+    """Before `order` goes out, settle the earlier unresolved order in the
+    same symbol (see _settle_one). Returns None when the symbol is clear to
+    trade, else why `order` must not be placed this pass (a booked late fill
+    also stops it: the plan is now stale); the flag says an earlier order is
+    STILL unresolved, as opposed to just settled. Only the first flagged order is
+    looked at per call, which bounds the wait to RESOLVER_WORST_CASE_S; the
+    others keep their flag and block the symbol."""
+    if order.instrument != Instrument.shares or not _mirror_configured():
+        return None, False
+    from midas.config import settings
+
+    old_orders = _unresolved_orders(db, order.symbol, order.id)
+    reason: str | None = None
+    for i, old in enumerate(old_orders):
+        if i:
+            return reason or f"earlier order {old.id} is still unresolved at the broker", True
+        reason = _settle_one(db, old, settings.alpaca_paper_base_url)
+    return reason, bool(old_orders) and bool(old_orders[0].risk_check.get(UNRESOLVED_KEY))
+
+
+def sweep_unresolved(db: Session) -> dict[str, int]:
+    """Once per monitor pass, independent of new orders: ask the broker about
+    every unresolved order (at most SWEEP_MAX_ORDERS, oldest first, so the
+    pass is bounded by SWEEP_MAX_ORDERS x RESOLVER_WORST_CASE_S). A fill is
+    booked, a dead order cleared, an unreadable one left flagged."""
+    if not _mirror_configured():
+        return {"checked": 0, "settled": 0}
+    from midas.config import settings
+
+    checked = settled = 0
+    for old in _unresolved_orders(db, None, None)[:SWEEP_MAX_ORDERS]:
+        checked += 1
+        try:
+            _settle_one(db, old, settings.alpaca_paper_base_url)
+        except Exception:  # one bad order must not stop the pass or the reconciliation after it
+            logger.exception("sweep of unresolved order %s failed", old.id)
+            continue
+        if not is_unresolved(old):
+            settled += 1
+    return {"checked": checked, "settled": settled}
 
 
 def submit(db: Session, order: Order) -> Order:
@@ -980,6 +1112,21 @@ def submit(db: Session, order: Order) -> Order:
     through the mid plus per-contract fees, never at the frictionless mid."""
     from midas.config import settings
 
+    blocked, still_unresolved = _resolve_unresolved(db, order)  # before ANY check
+    if blocked is not None:
+        order.status = OrderStatus.rejected
+        order.error = f"not placed: {blocked}; will retry next pass"
+        _mark_transient(order)  # nothing was sent for THIS order
+        if still_unresolved:
+            order.risk_check = {**order.risk_check, BLOCKED_KEY: True}
+        record_event(
+            db,
+            event_type="order.rejected",
+            summary=f"{order.symbol}: {order.error}",
+            subject_type="order",
+            subject_id=order.id,
+        )
+        return order
     price = mark_price(db, order)
     option_mid = price
     fee = 0.0
@@ -1025,19 +1172,6 @@ def submit(db: Session, order: Order) -> Order:
     fill_source = "sim"
     alpaca_id = None
     cancelled_stop: bool | None = False
-    blocked = _resolve_unresolved(db, order)
-    if blocked is not None:
-        order.status = OrderStatus.rejected
-        order.error = f"not placed: {blocked}; will retry next pass"
-        _mark_transient(order)  # nothing was sent for THIS order
-        record_event(
-            db,
-            event_type="order.rejected",
-            summary=f"{order.symbol}: {order.error}",
-            subject_type="order",
-            subject_id=order.id,
-        )
-        return order
     if order.side == OrderSide.sell and order.instrument == Instrument.shares and order.position_id:
         cancelled_stop = _cancel_standing_stop(db, order.position_id)
         if cancelled_stop is None:  # noqa: SIM102
@@ -1062,6 +1196,14 @@ def submit(db: Session, order: Order) -> Order:
     else:
         try:
             mirrored = _mirror_to_alpaca(order)
+        except BrokerAuthFailed as exc:
+            order.status = OrderStatus.rejected
+            order.error = f"{exc}; will retry next pass"
+            _mark_transient(order)
+            _alert_auth_once(db, order, str(exc))
+            if cancelled_stop:
+                _restore_standing_stop(db, order.position_id)
+            return order
         except BrokerOrderRejected as exc:
             # Alpaca refused it and holds nothing: deterministic, not retried
             order.status = OrderStatus.rejected

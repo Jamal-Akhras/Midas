@@ -2150,6 +2150,7 @@ def _run_monitor_pass(
 
         if _s.alpaca_api_key and _s.alpaca_api_secret:
             try:
+                summary["unresolved_orders"] = paper_broker.sweep_unresolved(db)
                 summary["reconcile"] = paper_broker.reconcile_mirrored_orders(db)
             except Exception:
                 logger.exception("reconciliation failed")

@@ -19,8 +19,11 @@ from midas.models import (
     PipelineRun,
     ResearchArtifact,
     SystemState,
+    ThesisStatus,
+    TradeThesis,
 )
 from midas.notify import brief, push
+from midas.risk.engine import CASH_FILL_ALLOWANCE
 from midas.strategy import core
 from midas.tools import market_data
 from midas.tools.registry import TOOLS
@@ -276,6 +279,9 @@ def test_an_unresolved_order_is_looked_up_not_re_placed_when_a_sibling_is_transi
     ]
     assert len(acme_fills) == 1  # never bought twice
     assert not paper_broker.is_unresolved(acme_first)
+    # the late-booked position hangs off a thesis a normal fill would leave
+    position = next(p for p in core.core_positions(db) if p.ticker == "ACME")
+    assert db.get(TradeThesis, position.thesis_id).status == ThesisStatus.executed
 
 
 def _partial(state):
@@ -357,7 +363,8 @@ def test_a_buy_one_cent_over_the_cash_is_capped_not_rejected(db):
     report = core.ExecutionReport()
     core._buy_slice(db, _artifact(db), planned, {}, 1e9, "t", report)
     (order,) = report.orders
-    expected = math.floor(cash / price * 1000 + 1e-9) / 1000
+    spendable = cash * (1 - CASH_FILL_ALLOWANCE)
+    expected = math.floor(spendable / price * 1000 + 1e-9) / 1000
     assert order.qty == expected and order.qty < planned.qty
     assert order.status == OrderStatus.filled and report.rejected == {}
     assert paper_broker.get_account(db)["cash"] >= 0
@@ -371,3 +378,70 @@ def test_a_buy_capped_below_the_minimum_is_skipped(db):
     assert report.orders == []
     skipped = _events(db, "core.skipped")
     assert skipped and "not enough paper cash" in skipped[0].summary
+
+
+def test_a_buy_does_not_become_a_terminal_cash_rejection_when_the_quote_ticks_up(db):
+    planned, price = _planned(db, qty=10.123456)
+    # the plan was priced 0.1% under the quote that submit will see
+    stale = core.PlannedOrder("ACME", "buy", planned.qty, price * 0.999, 0.3, 0.0)
+    paper_broker.set_account(db, cash=planned.qty * stale.est_price - 0.01, equity=100_000.0)
+    report = core.ExecutionReport()
+    core._buy_slice(db, _artifact(db), stale, {}, 1e9, "t", report)
+    (order,) = report.orders
+    assert order.status == OrderStatus.filled and report.rejected == {}
+
+
+def test_the_exhausted_alert_says_an_unresolved_order_may_still_be_live(db, monkeypatch):
+    _broker_on(monkeypatch)
+    state = {"first": True}
+
+    def behaviour(order):
+        if order.symbol == "ACME" and state["first"]:
+            state["first"] = False
+            return paper_broker.BrokerOrderUnresolved("alp-ACME: live", "alp-ACME")
+        if order.symbol == "BOLT":
+            return None
+        return (100.0, f"alp-{order.id}", order.qty)
+
+    _stub_mirror(monkeypatch, behaviour)
+    FakeAlpaca(lookup=(500, {})).install(monkeypatch)  # the broker cannot be read
+    for _ in range(core.MAX_REBALANCE_ATTEMPTS):
+        core.run_rebalance(db, force=True)
+        db.commit()
+    assert not core.rebalance_due(db)
+    alerts = [a for a in _events(db, "ops.alert") if "gave up" in a.summary]
+    assert len(alerts) == 1
+    summary = alerts[0].summary
+    assert "MAY STILL BE LIVE" in summary and "ACME" in summary
+    assert "never filled: BOLT" in summary and "never filled: ACME" not in summary
+    assert set(alerts[0].payload["unresolved"]) == {"ACME"}
+
+
+def test_a_401_makes_the_rebalance_retry_with_one_alert(db, monkeypatch):
+    _broker_on(monkeypatch)
+    FakeAlpaca(post=(401, {"code": 40110000, "message": "request is not authorized"})).install(
+        monkeypatch
+    )
+    result = core.run_rebalance(db)
+    db.commit()
+    assert result["status"] == "failed" and result["retry"] is True
+    assert core.rebalance_due(db) and core.core_positions(db) == []
+    alerts = _events(db, "ops.alert")
+    assert len(alerts) == 1 and "401" in alerts[0].summary
+
+
+def test_a_rebalance_stops_starting_orders_once_its_wait_budget_is_spent(db, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock["t"])
+    real_submit = paper_broker.submit
+
+    def slow(session, order):
+        clock["t"] += core.REBALANCE_WAIT_BUDGET_S + 1  # the first order waited out the budget
+        return real_submit(session, order)
+
+    monkeypatch.setattr(paper_broker, "submit", slow)
+    result = core.run_rebalance(db, force=True)
+    db.commit()
+    assert result["status"] == "failed" and result["retry"] is True
+    assert len(core.core_positions(db)) == 1  # one order placed, the rest deferred
+    assert core.rebalance_due(db)

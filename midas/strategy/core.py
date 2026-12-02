@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -76,6 +77,11 @@ LAST_REBALANCE_KEY = "core_last_rebalance"
 ATTEMPTS_KEY = "core_rebalance_attempts"
 MAX_REBALANCE_ATTEMPTS = 3  # passes that may retry a rebalance with unfilled orders
 MIN_TRADE_USD = 25.0
+# A rebalance starts no further order once it has waited this long on the
+# broker (seconds), so the whole of it stays inside the monitor's 25-minute
+# pass lock: the budget plus one order at its worst, see
+# worst_case_rebalance_wait_s. Deferred orders are retried like any transient.
+REBALANCE_WAIT_BUDGET_S = 480.0
 SHORTFALL_TOLERANCE = 0.001  # shares: the broker rounds fractional orders to 3 decimals
 SIGNAL_ADJUSTMENT = "all"  # splits and dividends: the basis the backtest averages
 
@@ -139,6 +145,16 @@ class CorePlan:
 
 
 # ---------- pure rules ----------
+
+
+def worst_case_rebalance_wait_s(orders: int) -> float:
+    """The longest a rebalance of `orders` orders can wait on the broker: every
+    order at its worst (with an earlier unresolved order to settle first),
+    but no order is started after REBALANCE_WAIT_BUDGET_S."""
+    from midas.execution import paper_broker
+
+    one = paper_broker.worst_case_order_with_resolver_s()
+    return min(orders * one, REBALANCE_WAIT_BUDGET_S + one)
 
 
 def core_universe() -> list[str]:
@@ -521,13 +537,25 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
             unfilled = {**report.transient, **report.failed}
             if exhausted:
                 _mark_rebalanced(db, run.id)
+                maybe_live = sorted(report.unresolved)
+                never = sorted(t for t in unfilled if t not in report.unresolved)
                 record_event(
                     db,
                     event_type="ops.alert",
-                    summary=f"core rebalance gave up after {attempts} passes; never filled: "
-                    + ", ".join(sorted(unfilled)),
+                    summary=f"core rebalance gave up after {attempts} passes"
+                    + (f"; never filled: {', '.join(never)}" if never else "")
+                    + (
+                        f"; MAY STILL BE LIVE OR FILLED at the broker (unresolved): "
+                        f"{', '.join(maybe_live)}"
+                        if maybe_live
+                        else ""
+                    ),
                     run_id=run.id,
-                    payload={"unfilled": unfilled, "attempts": attempts},
+                    payload={
+                        "unfilled": unfilled,
+                        "unresolved": dict(report.unresolved),
+                        "attempts": attempts,
+                    },
                 )
             run.status = RunStatus.failed
             run.error = (
@@ -585,6 +613,7 @@ class ExecutionReport:
     rejected: dict[str, str] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
     transient: dict[str, str] = field(default_factory=dict)
+    unresolved: dict[str, str] = field(default_factory=dict)  # subset: may still be live
 
 
 def core_holdings(db: Session) -> dict[str, list[Position]]:
@@ -615,7 +644,11 @@ def execute_plan(db: Session, artifact_id: uuid.UUID, *, approved_by: str) -> Ex
     equity = float(paper_broker.get_account(db)["equity"])
     allocation = equity * settings.core_allocation_pct / 100.0
     report = ExecutionReport()
+    started = time.monotonic()
     for planned in plan.orders:
+        if time.monotonic() - started > REBALANCE_WAIT_BUDGET_S:
+            report.transient[planned.ticker] = "deferred: this pass's broker wait budget is spent"
+            continue
         side = OrderSide.buy if planned.side == "buy" else OrderSide.sell
         holdings = core_holdings(db)
         rows = holdings.get(planned.ticker, [])
@@ -737,10 +770,12 @@ def _buy_slice(
             )
             return
     # a cash rejection is terminal for the month, so never size a buy above
-    # the cash the ledger holds (floored to the three decimals the broker adopts)
-    from midas.execution import paper_broker
+    # the spendable cash, i.e. with headroom for the live quote ticking above the
+    # plan's price (floored to the three decimals the broker adopts)
 
-    cash = float(paper_broker.get_account(db)["cash"])
+    from midas.risk.engine import spendable_cash_usd
+
+    cash = spendable_cash_usd(db)  # cash less the allowance the swing book also leaves
     if qty * planned.est_price > cash:
         qty = math.floor(max(cash, 0.0) / planned.est_price * 1000 + 1e-9) / 1000
         if qty * planned.est_price < MIN_TRADE_USD:
@@ -835,6 +870,8 @@ def _place(
         report.rejected[planned.ticker] = order.error
         if paper_broker.is_retryable_rejection(order):
             report.transient[planned.ticker] = order.error
+        if paper_broker.is_unresolved(order) or paper_broker.is_blocked_by_unresolved(order):
+            report.unresolved[planned.ticker] = order.error
         record_event(
             db,
             event_type="core.rejected",

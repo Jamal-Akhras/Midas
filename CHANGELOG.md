@@ -297,8 +297,11 @@ not yet cut a release, so everything sits under Unreleased.
   never filled. A retry plans afresh from current holdings, so filled orders
   are not repeated, and on a later day it uses that day's signal bar. Risk,
   cash, limit and broker-refused (4xx) orders are still the month's answer.
-  A core buy is now capped at the ledger cash (floored to three decimals) so a
-  cent of drift cannot cost a slice its month.
+  A core buy is now sized against spendable cash (cash less the 0.5% fill
+  allowance the swing book also leaves, floored to three decimals), so a quote
+  that ticks up between plan and fill cannot turn it into a cash rejection
+  that is terminal for the month. A rebalance starts no new order after 480
+  seconds of broker waiting; the rest are retried.
 - A mirrored order that times out at Alpaca is cancelled (re-sent while it
   reads live; `pending_cancel` is read on) and its final state read: a fill
   that lands during the cancel, or a partial fill, is booked at the filled
@@ -306,9 +309,15 @@ not yet cut a release, so everything sits under Unreleased.
   reply) is looked up by client order id before anything is concluded; a plain
   connect failure is a transient outage. An order whose state still cannot be
   established is flagged `broker_unresolved` and alerts once; before any
-  later order in that symbol (core or swing) goes out, the broker is asked
-  what became of it, a late fill is booked, and the new order waits a pass.
-  Waits are bounded: at most 94 seconds per order.
+  later order in that symbol (core or swing) reaches any check, and once per
+  monitor pass regardless, the broker is asked what became of it; a late fill
+  is booked at the broker's own fill time and a rejected core thesis is
+  restored. A 401 (bad or rotated keys) is retried and raises one `ops.alert`
+  per pass; every 403 stays a terminal refusal (the body does not reliably
+  separate authentication from buying power). Waits are bounded: per request
+  the sum of the connect, read, write and pool phases (7 s), at most 154 s per
+  order (237 s with an earlier unresolved order to settle) and 717 s per
+  rebalance, inside the 25-minute pass lock.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are

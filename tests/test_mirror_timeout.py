@@ -259,16 +259,6 @@ def test_lookup_that_cannot_be_read_is_unresolved(monkeypatch):
         pb._lookup_alpaca_id("https://x", "cid-1")
 
 
-# ---------- time bound ----------
-
-
-def test_six_orders_in_the_worst_case_stay_well_inside_the_pass_lock():
-    from midas.scheduler.monitor import PASS_LOCK_TTL_MINUTES
-
-    assert pb.WORST_CASE_ORDER_WAIT_S == 94  # the figure the comment in paper_broker states
-    assert 6 * pb.WORST_CASE_ORDER_WAIT_S < 0.5 * PASS_LOCK_TTL_MINUTES * 60
-
-
 # ---------- partial fills reach the ledger ----------
 
 
@@ -291,10 +281,10 @@ def test_partial_fill_books_order_cash_and_position(db, monkeypatch):
 # ---------- unresolved orders ----------
 
 
-def _unresolved(db, monkeypatch, **kwargs):
+def _unresolved(db, monkeypatch, ticker="SPY", **kwargs):
     """Leave an order unresolved: it timed out and the cancel never took."""
     fake = FakeAlpaca([NEW], delete_raises=True, **kwargs).install(monkeypatch)
-    order = _order(db)
+    order = _order(db, ticker=ticker)
     pb.submit(db, order)
     assert pb.is_unresolved(order)
     return order, fake
@@ -385,3 +375,205 @@ def test_the_guard_only_applies_to_the_unresolved_symbol(db, monkeypatch):
     pb.submit(db, other)
     assert other.status == OrderStatus.filled and "LOOKUP" not in fake.verbs()
     assert pb.is_unresolved(old)
+
+
+# ---------- the guard runs before every other check ----------
+
+
+def test_a_limit_refusal_does_not_skip_the_look_at_the_unresolved_order(db, monkeypatch):
+    old, _ = _unresolved(db, monkeypatch)
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "99.5"}
+    fake = FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    new = _order(db, limit_price=99.0)  # the mark is 100: the limit would refuse it
+    pb.submit(db, new)
+    assert fake.lookup_params == [{"client_order_id": str(old.id)}]
+    assert old.status == OrderStatus.filled and not pb.is_unresolved(old)
+    assert db.scalar(select(Position).where(Position.thesis_id == old.thesis_id)) is not None
+
+
+def test_a_cash_refusal_does_not_skip_the_look_at_the_unresolved_order(db, monkeypatch):
+    old, _ = _unresolved(db, monkeypatch)
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "99.5"}
+    fake = FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    new = _order(db, qty=10_000_000)  # far more than the paper cash
+    pb.submit(db, new)
+    assert fake.lookup_params == [{"client_order_id": str(old.id)}]
+    assert old.status == OrderStatus.filled
+
+
+# ---------- a late sell ----------
+
+
+def test_a_late_sell_closes_the_position_once_and_credits_the_cash(db, monkeypatch):
+    FakeAlpaca([FILLED]).install(monkeypatch)
+    buy = _order(db)
+    pb.submit(db, buy)
+    thesis = db.get(TradeThesis, buy.thesis_id)
+    position = pb.apply_fill_to_position(db, buy, thesis)
+
+    def sell():
+        o = Order(
+            thesis_id=thesis.id,
+            position_id=position.id,
+            side=OrderSide.sell,
+            instrument=Instrument.shares,
+            symbol="SPY",
+            qty=10,
+            reason=OrderReason.exit,
+            status=OrderStatus.approved,
+        )
+        db.add(o)
+        db.flush()
+        return o
+
+    FakeAlpaca([NEW], delete_raises=True).install(monkeypatch)
+    first = sell()
+    pb.submit(db, first)
+    assert pb.is_unresolved(first) and position.status.value == "open"
+    cash0 = pb.get_account(db)["cash"]
+
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "101"}
+    fake = FakeAlpaca([FILLED], lookup=(200, late)).install(monkeypatch)
+    second = sell()
+    pb.submit(db, second)
+    assert "POST" not in fake.verbs() and second.status == OrderStatus.rejected
+    assert position.status.value == "closed" and position.qty == 0
+    assert pb.get_account(db)["cash"] == pytest.approx(cash0 + 1010)
+    assert first.status == OrderStatus.filled and first.filled_price == 101
+
+
+# ---------- dating, thesis ----------
+
+
+def test_a_late_fill_carries_the_brokers_fill_time(db, monkeypatch):
+    old, _ = _unresolved(db, monkeypatch)
+    late = {
+        "id": "alp-1",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": "99.5",
+        "filled_at": "2026-11-03T15:00:00.123456789Z",
+    }
+    FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    pb.submit(db, _order(db))
+    assert old.filled_at.replace(tzinfo=None).isoformat() == "2026-11-03T15:00:00.123456"
+
+
+def test_an_immediate_fill_is_still_dated_now(db, monkeypatch):
+    from midas.models import utcnow
+
+    FakeAlpaca([FILLED]).install(monkeypatch)
+    order = _order(db)
+    pb.submit(db, order)
+    assert abs((utcnow() - order.filled_at.replace(tzinfo=utcnow().tzinfo)).total_seconds()) < 60
+
+
+def test_a_late_buy_restores_a_core_thesis_that_was_rejected(db, monkeypatch):
+    from midas.models import CORE_BOOK
+
+    old, _ = _unresolved(db, monkeypatch)
+    thesis = db.get(TradeThesis, old.thesis_id)
+    thesis.book = CORE_BOOK
+    thesis.status = ThesisStatus.rejected  # what a core buy that looked unfilled leaves
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "99.5"}
+    FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    pb.submit(db, _order(db))
+    assert thesis.status == ThesisStatus.executed
+
+
+def test_a_swing_thesis_the_operator_rejected_stays_rejected(db, monkeypatch):
+    old, _ = _unresolved(db, monkeypatch)
+    thesis = db.get(TradeThesis, old.thesis_id)
+    thesis.status = ThesisStatus.rejected
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "99.5"}
+    FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    pb.submit(db, _order(db))
+    assert thesis.status == ThesisStatus.rejected  # only a core buy's own rejection is undone
+
+
+# ---------- 401 ----------
+
+
+def test_a_401_is_retried_and_alerts_once_per_pass(db, monkeypatch):
+    body = {"code": 40110000, "message": "request is not authorized"}
+    fake = FakeAlpaca(post=(401, body)).install(monkeypatch)
+    orders = [_order(db, ticker=t) for t in ("SPY", "QQQ", "IWM")]
+    for order in orders:
+        pb.submit(db, order)
+    assert all(pb.is_transient_rejection(o) for o in orders)
+    assert fake.verbs().count("LOOKUP") == 0
+    alerts = _events(db, "ops.alert")
+    assert len(alerts) == 1 and "credentials" in alerts[0].summary and "401" in alerts[0].summary
+
+
+def test_a_403_stays_a_terminal_refusal(db, monkeypatch):
+    FakeAlpaca(post=(403, {"code": 40310000, "message": "forbidden"})).install(monkeypatch)
+    order = _order(db)
+    pb.submit(db, order)
+    assert not pb.is_retryable_rejection(order) and _events(db, "ops.alert") == []
+
+
+# ---------- the sweep ----------
+
+
+def test_the_sweep_books_a_late_fill_without_any_new_order(db, monkeypatch):
+    old, _ = _unresolved(db, monkeypatch)
+    late = {"id": "alp-1", "status": "filled", "filled_qty": "10", "filled_avg_price": "99.5"}
+    FakeAlpaca([NEW], lookup=(200, late)).install(monkeypatch)
+    assert pb.sweep_unresolved(db) == {"checked": 1, "settled": 1}
+    assert old.status == OrderStatus.filled and not pb.is_unresolved(old)
+    assert db.scalar(select(Position).where(Position.thesis_id == old.thesis_id)) is not None
+    assert pb.sweep_unresolved(db) == {"checked": 0, "settled": 0}  # nothing left to look at
+
+
+def test_the_sweep_clears_a_dead_order_and_leaves_an_unreadable_one(db, monkeypatch):
+    dead_order, _ = _unresolved(db, monkeypatch)
+    live_order, _ = _unresolved(db, monkeypatch, ticker="QQQ")
+    dead = {"id": "alp-1", "status": "canceled", "filled_qty": "0"}
+    FakeAlpaca([NEW], lookup=[(200, dead)] + [(500, {})] * pb.LOOKUP_TRIES).install(monkeypatch)
+    result = pb.sweep_unresolved(db)
+    assert result == {"checked": 2, "settled": 1}
+    assert [pb.is_unresolved(dead_order), pb.is_unresolved(live_order)].count(True) == 1
+
+
+def test_the_sweep_is_bounded(db, monkeypatch):
+    for n in range(pb.SWEEP_MAX_ORDERS + 2):
+        _unresolved(db, monkeypatch, ticker=f"T{n}")
+    fake = FakeAlpaca([NEW], lookup=(404, {})).install(monkeypatch)
+    assert pb.sweep_unresolved(db)["checked"] == pb.SWEEP_MAX_ORDERS
+    assert fake.verbs().count("LOOKUP") == pb.SWEEP_MAX_ORDERS * pb.LOOKUP_TRIES
+
+
+def test_the_sweep_does_nothing_without_broker_keys(db, monkeypatch):
+    _unresolved(db, monkeypatch)
+    monkeypatch.setattr(settings, "alpaca_mirror_orders", False)
+    assert pb.sweep_unresolved(db) == {"checked": 0, "settled": 0}
+
+
+def test_the_monitor_pass_calls_the_sweep():
+    import inspect
+
+    from midas.scheduler import monitor
+
+    assert "sweep_unresolved" in inspect.getsource(monitor)
+
+
+# ---------- time bound, composed ----------
+
+
+def test_the_composed_worst_case_stays_inside_the_pass_lock():
+    from midas.scheduler.monitor import PASS_LOCK_TTL_MINUTES
+    from midas.strategy import core
+
+    lock = PASS_LOCK_TTL_MINUTES * 60
+    one = pb.worst_case_order_with_resolver_s()  # resolver, then the order itself
+    # rebuilt from the request-level constants, not read back from the figure
+    request = pb.HTTP_CONNECT_S + pb.HTTP_READ_S + pb.HTTP_WRITE_S + pb.HTTP_POOL_S
+    lookup = pb.LOOKUP_TRIES * request + (pb.LOOKUP_TRIES - 1) * pb.LOOKUP_PAUSE_S
+    settle = pb.SETTLE_TRIES * (2 * request + 1)
+    assert one == request + lookup + pb.POLL_TRIES * (1 + request) + settle + lookup + settle
+    # unbounded, six such orders would not fit comfortably; the wait budget is what fixes that
+    assert 6 * one > 0.5 * lock
+    assert core.worst_case_rebalance_wait_s(6) == core.REBALANCE_WAIT_BUDGET_S + one
+    assert core.worst_case_rebalance_wait_s(6) < 0.6 * lock
+    assert 0.3 * lock > pb.SWEEP_MAX_ORDERS * pb.RESOLVER_WORST_CASE_S
