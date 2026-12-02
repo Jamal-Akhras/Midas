@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from midas.audit import record_event
+from midas.execution import income
 from midas.models import (
     SWING_BOOK,
     ActorType,
@@ -52,12 +53,12 @@ def get_account(db: Session) -> dict[str, Any]:
         )
         db.add(row)
         db.flush()
-    return dict(row.value)
+    return income.with_total(row.value)
 
 
 def set_account(db: Session, *, cash: float, equity: float) -> None:
     row = db.get(SystemState, ACCOUNT_KEY)
-    value = {"cash": round(cash, 2), "equity": round(equity, 2)}
+    value = {**(row.value if row else {}), "cash": round(cash, 2), "equity": round(equity, 2)}
     if row is None:
         db.add(SystemState(key=ACCOUNT_KEY, value=value))
     else:

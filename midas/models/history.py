@@ -28,7 +28,7 @@ def record_equity_point(db: Session, min_interval_minutes: int = 30) -> EquityPo
     from midas.execution.paper_broker import get_account
 
     account = get_account(db)
-    point = EquityPoint(equity=account["equity"], cash=account["cash"])
+    point = EquityPoint(equity=account["total_equity"], cash=account["cash"])
     db.add(point)
     db.flush()
     return point

@@ -236,10 +236,12 @@ def stats(db: Session) -> dict:
         ),
     }
 
+    from midas.execution.income import totals as income_totals
     from midas.pipeline.events import flag_stats
 
     return {
         "counterfactual": counterfactual,
+        "income": income_totals(db),
         "event_flags": flag_stats(db),
         "self_funding": {
             "realized_pnl_30d": round(pnl_30d, 2),

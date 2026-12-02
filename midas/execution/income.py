@@ -23,7 +23,7 @@ cash is adopted into ledger cash and the bucket is not credited.
 
 import logging
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -36,7 +36,9 @@ from midas.models import (
     CashIncome,
     Instrument,
     Order,
+    OrderSide,
     OrderStatus,
+    SystemState,
     aware,
 )
 
@@ -56,11 +58,39 @@ class DistributionSourceError(RuntimeError):
 # ------------------------------------------------------------ the account
 
 
+def with_total(value: dict) -> dict:
+    """The account dict as callers see it: `equity` stays tradable equity
+    (cash + marked positions); the bucket and the total are added."""
+    out = dict(value)
+    bucket = round(float(out.get(BUCKET_KEY) or 0.0), 2)
+    out[BUCKET_KEY] = bucket
+    out["total_equity"] = round(float(out.get("equity") or 0.0) + bucket, 2)
+    return out
+
+
+def add_to_bucket(db: Session, amount: float) -> None:
+    from midas.execution.paper_broker import ACCOUNT_KEY, get_account
+
+    get_account(db)  # creates the row on a fresh ledger
+    row = db.get(SystemState, ACCOUNT_KEY)
+    current = float((row.value or {}).get(BUCKET_KEY) or 0.0)
+    row.value = {**row.value, BUCKET_KEY: round(current + amount, 2)}
+    db.flush()
+
+
 def _add_cash(db: Session, amount: float) -> None:
     from midas.execution.paper_broker import get_account, set_account
 
     account = get_account(db)
     set_account(db, cash=account["cash"] + amount, equity=account["equity"])
+
+
+def totals(db: Session) -> dict:
+    """Cumulative fees (negative) and distributions credited to the bucket."""
+    rows = db.scalars(select(CashIncome)).all()
+    fees = sum(r.amount for r in rows if r.kind == "fee")
+    dists = sum(r.amount for r in rows if r.kind == "distribution" and r.destination == "bucket")
+    return {"fees_usd": round(fees, 2), "distributions_usd": round(dists, 2)}
 
 
 # ------------------------------------------------------------- broker I/O
@@ -107,6 +137,94 @@ def _fetch_activities(activity_type: str) -> list[dict]:
 
 def fetch_fee_activities() -> list[dict]:
     return _fetch_activities("FEE")
+
+
+def fetch_div_activities() -> list[dict]:
+    return _fetch_activities("DIV")
+
+
+def _fetch_alpaca_distributions(symbols: list[str], start: date, end: date) -> list[dict]:
+    import httpx
+
+    from midas.config import settings
+    from midas.execution.paper_broker import _alpaca_headers
+
+    out: list[dict] = []
+    token: str | None = None
+    for _ in range(_MAX_PAGES):
+        params: dict[str, Any] = {
+            "symbols": ",".join(symbols),
+            "types": "cash_dividend",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "limit": 1000,
+        }
+        if token:
+            params["page_token"] = token
+        r = httpx.get(
+            f"{settings.alpaca_data_base_url}/v1/corporate-actions",
+            params=params,
+            headers=_alpaca_headers(),
+            timeout=20,
+        )
+        r.raise_for_status()
+        body = r.json()
+        for row in (body.get("corporate_actions") or {}).get("cash_dividends") or []:
+            out.append(
+                {
+                    "symbol": str(row["symbol"]).upper(),
+                    "ex_date": str(row["ex_date"])[:10],
+                    "pay_date": (str(row.get("payable_date") or "")[:10] or None),
+                    "per_share": float(row["rate"]),
+                    "source": "alpaca",
+                }
+            )
+        token = body.get("next_page_token")
+        if not token:
+            break
+    return out
+
+
+def _fetch_yfinance_distributions(symbols: list[str], start: date, end: date) -> list[dict]:
+    from midas.tools.market_data import _yf
+
+    yf = _yf()
+    if yf is None:
+        raise RuntimeError("yfinance is not installed")
+    out: list[dict] = []
+    for symbol in symbols:
+        series = yf.Ticker(symbol).dividends
+        for stamp, amount in series.items():
+            ex = stamp.date()
+            if start <= ex <= end and float(amount) > 0:
+                out.append(
+                    {
+                        "symbol": symbol,
+                        "ex_date": ex.isoformat(),
+                        "pay_date": None,
+                        "per_share": float(amount),
+                        "source": "yfinance",
+                    }
+                )
+    return out
+
+
+def fetch_distributions(symbols: list[str], start: date, end: date) -> list[dict]:
+    """Cash distributions with ex-dates in [start, end]: the broker's data API
+    first (the repo's convention), yfinance when it fails or has no key."""
+    from midas.config import settings
+
+    if settings.alpaca_api_key and settings.alpaca_api_secret:
+        try:
+            return _fetch_alpaca_distributions(symbols, start, end)
+        except Exception as exc:
+            logger.warning(
+                "alpaca corporate actions failed (%s); trying yfinance", type(exc).__name__
+            )
+    try:
+        return _fetch_yfinance_distributions(symbols, start, end)
+    except Exception as exc:
+        raise DistributionSourceError(f"no distribution source: {type(exc).__name__}") from exc
 
 
 # ------------------------------------------------------------------ helpers
@@ -230,6 +348,197 @@ def sync_fees(db: Session, today: date) -> dict:
     return {"deducted": deducted}
 
 
+# ---------------------------------------------------------- distributions
+
+
+def held_before(orders: list[Order], symbol: str, ex_date: date) -> float:
+    """Shares held at the close of the trading day before the ex-date: buys
+    minus sells filled before the ex-date (New York dates), not the current
+    position."""
+    qty = 0.0
+    for o in orders:
+        if o.symbol != symbol or _et_date(o.filled_at) >= ex_date:
+            continue
+        qty += o.qty if o.side == OrderSide.buy else -o.qty
+    return round(qty, 6)
+
+
+def _matching_div(
+    divs: list[dict], symbol: str, ex: date, pay: date | None, adopted: set[str]
+) -> dict | None:
+    for d in divs:
+        if str(d.get("symbol", "")).upper() != symbol or str(d.get("id")) in adopted:
+            continue
+        paid = _parse(str(d.get("date") or ""))
+        if paid is None:
+            continue
+        if pay is not None and paid in (pay, ex):
+            return d
+        if pay is None and ex <= paid <= ex + timedelta(days=_PAY_WINDOW_DAYS):
+            return d
+    return None
+
+
+def _broker_credit(db: Session, d: dict, symbol: str, ex: str, **extra: Any) -> float:
+    amount = round(float(d.get("net_amount") or 0.0), 2)
+    _add_cash(db, amount)
+    payload = {
+        "symbol": symbol,
+        "ex_date": ex,
+        "amount": amount,
+        "activity_id": str(d.get("id")),
+        "pay_date": str(d.get("date") or ""),
+        **extra,
+    }
+    record_event(
+        db,
+        event_type="cash.distribution_broker_credited",
+        summary=f"{symbol} {ex}: the broker paid {amount:.2f} into cash; ledger cash adopts it",
+        actor_type=ActorType.system,
+        payload=payload,
+    )
+    return amount
+
+
+def sync_distributions(db: Session, today: date) -> dict:
+    orders = _filled_shares(db)
+    first_fill: dict[str, date] = {}
+    for o in orders:
+        day = _et_date(o.filled_at)
+        if o.symbol not in first_fill or day < first_fill[o.symbol]:
+            first_fill[o.symbol] = day
+    if not first_fill:
+        return {"credited": 0}
+    try:
+        known = fetch_distributions(sorted(first_fill), min(first_fill.values()), today)
+        divs = fetch_div_activities()
+    except Exception as exc:
+        logger.warning(
+            "distribution lookup failed (%s); the credit waits for a later pass",
+            type(exc).__name__,
+        )
+        return {"error": type(exc).__name__}
+
+    done = _claimed(db, "distribution")
+    adopted = _claimed(db, "broker_div")
+    credited = 0
+    for d in sorted(known, key=lambda x: (x["ex_date"], x["symbol"])):
+        symbol, ex_s = d["symbol"], d["ex_date"]
+        ex = _parse(ex_s)
+        key = f"{symbol}:{ex_s}"
+        if ex is None or ex > today or key in done or symbol not in first_fill:
+            continue
+        if ex < first_fill[symbol]:
+            continue  # before this ledger ever held it
+        pay = _parse(d.get("pay_date") or "")
+        qty = held_before(orders, symbol, ex)
+        per_share = float(d["per_share"])
+        base = {"symbol": symbol, "ex_date": ex_s, "pay_date": d.get("pay_date")}
+        if qty <= 1e-9:
+            if _claim(db, kind="distribution", key=key, symbol=symbol, event_date=ex_s) is None:
+                continue
+            record_event(
+                db,
+                event_type="cash.distribution_skipped",
+                summary=f"{symbol} {ex_s}: not credited, nothing held before the ex-date",
+                actor_type=ActorType.system,
+                payload={**base, "reason": "nothing held", "per_share": per_share},
+            )
+            continue
+        broker = _matching_div(divs, symbol, ex, pay, adopted)
+        if broker is not None:
+            amount = round(float(broker.get("net_amount") or 0.0), 2)
+            row = _claim(
+                db,
+                kind="distribution",
+                key=key,
+                symbol=symbol,
+                event_date=ex_s,
+                amount=amount,
+                destination="cash",
+            )
+            if row is None:
+                continue
+            _claim(db, kind="broker_div", key=str(broker.get("id")), symbol=symbol)
+            adopted.add(str(broker.get("id")))
+            _broker_credit(db, broker, symbol, ex_s)
+            record_event(
+                db,
+                event_type="cash.distribution_skipped",
+                summary=f"{symbol} {ex_s}: not credited to the bucket, the broker paid it",
+                actor_type=ActorType.system,
+                payload={**base, "reason": "broker credited", "per_share": per_share},
+            )
+            continue
+        amount = round(per_share * qty, 2)
+        row = _claim(
+            db,
+            kind="distribution",
+            key=key,
+            symbol=symbol,
+            event_date=ex_s,
+            amount=amount,
+            destination="bucket",
+        )
+        if row is None:
+            continue
+        add_to_bucket(db, amount)
+        record_event(
+            db,
+            event_type="cash.distribution",
+            summary=f"{symbol} {ex_s}: distribution {per_share:g} x {qty:g} = {amount:.2f} credited",
+            actor_type=ActorType.system,
+            payload={
+                **base,
+                "per_share": per_share,
+                "qty": qty,
+                "amount": amount,
+                "source": d.get("source"),
+            },
+        )
+        credited += 1
+
+    reclassified = _reclassify_late_broker_divs(db, divs, adopted)
+    return {"credited": credited, "reclassified": reclassified}
+
+
+def _reclassify_late_broker_divs(db: Session, divs: list[dict], adopted: set[str]) -> int:
+    """A DIV activity can appear after the bucket was already credited (the
+    broker pushed it later). Its cash is real: move that credit out of the
+    bucket and into cash, so nothing is counted twice."""
+    moved = 0
+    for d in divs:
+        div_id = str(d.get("id"))
+        if div_id in adopted:
+            continue
+        paid = _parse(str(d.get("date") or ""))
+        if paid is None:
+            continue
+        symbol = str(d.get("symbol", "")).upper()
+        rows = db.scalars(
+            select(CashIncome).where(
+                CashIncome.kind == "distribution",
+                CashIncome.symbol == symbol,
+                CashIncome.destination == "bucket",
+            )
+        ).all()
+        for row in rows:
+            ex = _parse(row.event_date)
+            if ex is None or not (ex <= paid <= ex + timedelta(days=_PAY_WINDOW_DAYS)):
+                continue
+            if _claim(db, kind="broker_div", key=div_id, symbol=symbol) is None:
+                break
+            adopted.add(div_id)
+            add_to_bucket(db, -row.amount)
+            old = row.amount
+            row.destination = "cash"
+            row.amount = round(float(d.get("net_amount") or 0.0), 2)
+            _broker_credit(db, d, symbol, row.event_date, reclassified_from_bucket=old)
+            moved += 1
+            break
+    return moved
+
+
 # -------------------------------------------------------------------- entry
 
 
@@ -241,7 +550,10 @@ def sync_income(db: Session, today: date | None = None) -> dict:
         return {}
     today = today or today_et()
     out: dict[str, Any] = {}
-    stages: tuple[tuple[str, Callable[[Session, date], dict]], ...] = (("fees", sync_fees),)
+    stages: tuple[tuple[str, Callable[[Session, date], dict]], ...] = (
+        ("fees", sync_fees),
+        ("distributions", sync_distributions),
+    )
     for name, stage in stages:
         try:
             out[name] = stage(db, today)
