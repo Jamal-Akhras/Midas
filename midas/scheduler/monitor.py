@@ -1322,6 +1322,7 @@ def maybe_auto_cycle(session_factory: Callable[[], Session], router: ModelRouter
             )
         if full:
             results[t] = "skipped (no room for another position)"
+            _persist()
             continue
         results[t] = "committee running..."
         _persist()

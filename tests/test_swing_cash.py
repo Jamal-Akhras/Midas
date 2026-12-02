@@ -172,3 +172,55 @@ def test_the_cycle_stops_running_committees_once_the_room_is_gone(factory, monke
     assert ran == ["AAA"]
     assert out["committees"]["BBB"].startswith("skipped (no room")
     assert out["committees"]["CCC"].startswith("skipped (no room")
+
+
+def test_a_cap_landing_exactly_on_a_step_is_not_refused_for_float_dust(db):
+    # 15% of 973.85 / 194.77 = 0.75 shares exactly on a 0.001 step; the
+    # product 0.75 x 194.77 overshoots the budget by ~3e-14 in floating point
+    assert 0.75 * 194.77 > 973.85 * 15.0 / 100  # the dust this test is built on
+    paper_broker.set_account(db, cash=973.85, equity=973.85)
+    rc = engine.check_shares_trade(
+        db, account_equity=973.85, entry_price=194.77, stop_price=190.0, spendable_cash=973.85
+    )
+    assert rc.max_qty == 0.75
+    assert rc.checks["total_exposure"]["ok"] is True, rc.checks
+
+
+def test_cash_limited_with_the_book_full_reports_every_refusal(db, monkeypatch):
+    monkeypatch.setattr(settings, "max_open_positions", 1)
+    _core_account(db, monkeypatch, cash=20.0, equity=847.78)
+    _open_position(db, "HELD", qty=1.0, avg_price=50.0)  # a swing position: the book is full
+    th = _thesis(db, "AAA", lo=99.0, hi=100.0, stop=95.0)
+    with pytest.raises(executor.ExecutionRefused, match="max_open_positions") as exc:
+        executor.execute_thesis(db, th, approved_by="test")
+    assert not isinstance(exc.value, executor.CashLimited)
+
+
+def test_skipped_candidates_are_saved_for_the_ui(factory, monkeypatch):
+    from midas.models import SystemState
+    from midas.pipeline import committee as committee_mod
+    from midas.pipeline import screen
+    from midas.scheduler import monitor
+
+    monkeypatch.setattr(settings, "auto_cycle_weekdays", "mon,tue,wed,thu,fri,sat,sun")
+    monkeypatch.setattr(settings, "auto_cycle_max_committees", 5)
+    monkeypatch.setattr(monitor, "_minutes_since_open", lambda: 75.0)
+    cands = [{"ticker": t, "score": s} for t, s in (("AAA", 3), ("BBB", 2), ("CCC", 1))]
+    monkeypatch.setattr(screen, "run_screen", lambda f, r: {"candidates": cands})
+
+    def fake_committee(session_factory, router, ticker):
+        with session_factory() as db:
+            _thesis(db, ticker, lo=99.0, hi=100.0, stop=95.0)
+            db.commit()
+        return type("R", (), {"status": type("S", (), {"value": "done"})})()
+
+    monkeypatch.setattr(committee_mod, "run_committee", fake_committee)
+    with factory() as db:
+        paper_broker.set_account(db, cash=1_000.0, equity=1_000.0)
+        db.commit()
+    monitor.maybe_auto_cycle(factory, None)
+    with factory() as db:
+        stored = db.get(SystemState, "last_auto_cycle").value["results"]
+    assert stored["AAA"] == "done"
+    assert stored["BBB"].startswith("skipped (no room")
+    assert stored["CCC"].startswith("skipped (no room")

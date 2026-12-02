@@ -183,3 +183,43 @@ def test_bear_win_still_sizes_a_long_in_the_long_only_book(
         assert "for your judgment" in risk["direction_note"]
         investor_prompts = _prompts(db, "investor")
         assert investor_prompts and all("bear case won" in p for p in investor_prompts)
+
+
+def test_the_committee_shares_sizing_is_the_cash_capped_size_the_executor_would_use(
+    demo_mode, factory, demo_router, monkeypatch
+):
+    import math
+
+    from midas.execution import paper_broker
+    from midas.risk import engine as risk_engine
+
+    monkeypatch.setattr(structurer_checks, "candidate_structures", lambda *a, **k: [])
+    monkeypatch.setattr(settings, "fractional_shares", True)
+    monkeypatch.setattr(settings, "min_swing_notional_usd", 10.0)
+    with factory() as db:
+        paper_broker.set_account(db, cash=60.0, equity=1_000.0)  # cash binds, not the rules
+        db.commit()
+    calls = []
+    real = risk_engine.check_shares_trade
+
+    def spy(db, **kw):
+        calls.append(kw)
+        return real(db, **kw)
+
+    monkeypatch.setattr(risk_engine, "check_shares_trade", spy)
+
+    run_committee(factory, demo_router, "ACME")
+
+    with factory() as db:
+        risk = db.scalar(
+            select(ResearchArtifact).where(
+                ResearchArtifact.artifact_type == ArtifactType.risk_check
+            )
+        ).content
+        spendable = risk_engine.spendable_cash_usd(db)
+    assert calls and calls[-1]["spendable_cash"] == pytest.approx(spendable)
+    spot = calls[-1]["entry_price"]
+    assert "cash_cap" in risk["checks"], risk["checks"]
+    # the executor sizes the same entry the same way: floor(cash / price) to 3 decimals
+    assert risk["max_qty"] == math.floor(spendable / spot * 1000 + 1e-6) / 1000
+    assert risk["max_qty"] * spot <= 60.0

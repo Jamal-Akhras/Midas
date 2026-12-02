@@ -157,10 +157,11 @@ def execute_thesis(db: Session, thesis: TradeThesis, *, approved_by: str) -> Ord
         )
         # the engine already floors the size at MIN_SWING_NOTIONAL_USD; a
         # fraction of a share is a valid size (FRACTIONAL_SHARES)
-        if "cash_cap" in rc.checks and (
-            not rc.checks.get("min_notional", {}).get("ok", True)
-            or not rc.checks.get("size_nonzero", {}).get("ok", True)
-        ):
+        cash_driven = ("min_notional", "size_nonzero")
+        failing = {name for name, c in rc.checks.items() if not c["ok"]}
+        # only when the cash-sized floor is the SOLE failure: any other
+        # refusal (book full, exposure, halt) is reported with all reasons
+        if "cash_cap" in rc.checks and failing and failing <= set(cash_driven):
             raise CashLimited(
                 f"cash-limited size ${rc.max_qty * thesis.entry_zone_high:,.2f} is below "
                 f"the ${settings.min_swing_notional_usd:,.0f} minimum"

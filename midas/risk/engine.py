@@ -238,6 +238,11 @@ def swing_budget_pct() -> float:
 CASH_FILL_ALLOWANCE = 0.005
 
 
+# Float dust, far below a cent: a quantity floored onto an exact 0.001 step
+# can make quantity x price exceed the budget it was sized to by ~1e-13.
+EXPOSURE_TOLERANCE_USD = 1e-6
+
+
 def _floor_qty(qty: float) -> float:
     """Quantity rounded down to the three decimals Alpaca keeps (whole
     shares when fractional shares are off); the epsilon absorbs float noise
@@ -533,7 +538,7 @@ def _portfolio_checks(
         ok &= _check(
             checks,
             "total_exposure",
-            deployed + new_notional <= budget,
+            deployed + new_notional <= budget + EXPOSURE_TOLERANCE_USD,
             f"${deployed:,.0f} open + ${new_notional:,.0f} new",
             f"<= {budget_pct:g}% of equity (${budget:,.0f})",
         )
