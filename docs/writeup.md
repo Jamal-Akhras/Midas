@@ -84,7 +84,12 @@ good research and audit machine wrapped around a trading style that loses,
 and that the system had no way of knowing either fact about itself.
 
 **The return engine is now rules.** A core book holds equal slices of five
-ETFs, each only while above its 200-day average, rebalanced monthly. It
+ETFs, each only while above its 200-day average (dividend-adjusted closes;
+entered above the average plus a 1% band, left below it minus the band, so
+a slice near its average does not flip), rebalanced monthly. The band cut
+slice switches by about 30% in the backtest with no detectable change in
+return or drawdown, and an adjusted-versus-raw-price comparison found no
+detectable difference (+0.14% a year, 90% interval -0.34% to +0.66%). It
 trades through the same autonomy ladder, broker mirroring and audit trail
 as the committee, in its own book, so the committee's stops, reviews and
 statistics cannot touch it. The function it trades is the function the

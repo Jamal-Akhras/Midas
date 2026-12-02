@@ -7,8 +7,11 @@
 A personal, single-user trading system with an audit trail, in two parts:
 
 - **A rules-based core book.** A trend-filtered ETF allocation, rebalanced
-  monthly, that the backtests in [docs/results.md](docs/results.md) say
-  beats cash in every window tested with half the index's drawdown.
+  monthly (each slice on dividend-adjusted closes: entered above its
+  200-day average plus a 1% band, left below it minus the band), that the
+  backtests in [docs/results.md](docs/results.md) say beats cash in every
+  window tested with half the index's drawdown. The band cut slice switches
+  by about 30% with no detectable change in return or drawdown.
 - **An LLM research committee.** Agents research candidates with real tools
   (market data, SEC EDGAR, news, web search), argue bull against bear on
   different providers, structure defined-risk option trades through

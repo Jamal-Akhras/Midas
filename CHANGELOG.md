@@ -204,6 +204,7 @@ not yet cut a release, so everything sits under Unreleased.
   daily close against the average of completed closes, on dividend-adjusted bars, strict
   `>`, no hysteresis band. It no longer reads a partial bar or depends on the time of day
   it is computed; the stored value names the deciding bar (`signal_date`, `adjustment`).
+- `docs/results.md` is regenerated to 2026-12-01 with the core rows under the 1% band; on the same data the band moved the core rows' full-window return by 0.1 to 0.2 points and left their maximum drawdown unchanged; every other row moved only with the newer data.
 - The optional LLM gateway is now Fennas (renamed from Tollgate, 0.1.0): the
   cost ledger reads `X-Fennas-Cost`, and `docs/tollgate.md` is `docs/fennas.md`.
 - The core trend signal reads dividend-adjusted daily bars (Alpaca `adjustment=all`, 
