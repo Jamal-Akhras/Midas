@@ -73,7 +73,7 @@ CORE_BOOK = "core"
 SWING_BOOK = "swing"
 LAST_REBALANCE_KEY = "core_last_rebalance"
 ATTEMPTS_KEY = "core_rebalance_attempts"
-MAX_REBALANCE_ATTEMPTS = 3  # passes that may retry a rebalance whose orders raised
+MAX_REBALANCE_ATTEMPTS = 3  # passes that may retry a rebalance with unfilled orders
 MIN_TRADE_USD = 25.0
 SIGNAL_ADJUSTMENT = "all"  # splits and dividends: the basis the backtest averages
 
@@ -326,7 +326,7 @@ def _mark_rebalanced(db: Session, run_id: uuid.UUID) -> None:
 
 
 def _record_attempt(db: Session) -> int:
-    """Count a rebalance pass whose orders raised; the count is per calendar
+    """Count a rebalance pass whose orders raised or were transiently rejected; the count is per calendar
     month so a transient outage on the first trading day is retried on the
     next passes, not every day until month-end."""
     month = utcnow().strftime("%Y-%m")
@@ -502,8 +502,9 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
     }
 
     # The month is stamped only once this plan is the month's answer: nothing
-    # to do, executed (rejections included), proposed at L0, or abandoned
-    # after MAX_REBALANCE_ATTEMPTS passes whose orders raised.
+    # to do, executed (terminal rejections included), proposed at L0, or
+    # abandoned after MAX_REBALANCE_ATTEMPTS passes in which an order raised
+    # or the broker transiently failed to fill it.
     if not plan.orders:
         _mark_rebalanced(db, run.id)
         run.status = RunStatus.done
@@ -511,15 +512,25 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
     if settings.autonomy_level >= 1:
         report = execute_plan(db, artifact.id, approved_by=f"core_book(L{settings.autonomy_level})")
         orders = [f"{o.side.value} {o.qty:g} {o.symbol}: {o.status.value}" for o in report.orders]
-        if report.failed:
+        if report.failed or report.transient:
             attempts = _record_attempt(db)
             exhausted = attempts >= MAX_REBALANCE_ATTEMPTS
+            unfilled = {**report.transient, **report.failed}
             if exhausted:
                 _mark_rebalanced(db, run.id)
+                record_event(
+                    db,
+                    event_type="ops.alert",
+                    summary=f"core rebalance gave up after {attempts} passes; never filled: "
+                    + ", ".join(sorted(unfilled)),
+                    run_id=run.id,
+                    payload={"unfilled": unfilled, "attempts": attempts},
+                )
             run.status = RunStatus.failed
             run.error = (
-                f"{len(report.failed)} order(s) raised (attempt {attempts}): "
-                + "; ".join(f"{t}: {e}" for t, e in report.failed.items())
+                f"{len(report.failed)} order(s) raised, {len(report.transient)} "
+                f"transiently rejected (attempt {attempts}): "
+                + "; ".join(f"{t}: {e}" for t, e in unfilled.items())
             )[:800]
             return {
                 **result,
@@ -563,12 +574,14 @@ def run_rebalance(db: Session, *, force: bool = False) -> dict[str, Any]:
 class ExecutionReport:
     """What execute_plan did: every order it created, the fills, the tickers
     whose orders the broker rejected (this month's answer) and the tickers
-    whose orders raised (retried on a later pass)."""
+    whose orders raised or were rejected for a transient broker reason
+    (retried on a later pass; `transient` is a subset of `rejected`)."""
 
     orders: list[Order] = field(default_factory=list)
     fills: list[dict[str, Any]] = field(default_factory=list)
     rejected: dict[str, str] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
+    transient: dict[str, str] = field(default_factory=dict)
 
 
 def core_holdings(db: Session) -> dict[str, list[Position]]:
@@ -790,6 +803,8 @@ def _place(
         )
     elif order.status == OrderStatus.rejected:
         report.rejected[planned.ticker] = order.error
+        if paper_broker.is_transient_rejection(order):
+            report.transient[planned.ticker] = order.error
         record_event(
             db,
             event_type="core.rejected",

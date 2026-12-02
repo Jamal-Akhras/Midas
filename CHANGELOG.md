@@ -281,6 +281,15 @@ not yet cut a release, so everything sits under Unreleased.
   (set for gpt-4o and gpt-4o-mini); the count is kept in the call's
   `router_decision.cached_tokens_in`. `routing.yaml` feeds the strategy
   fingerprint, so deploying this restarts the evidence clock.
+- A core rebalance with an order the broker transiently failed to fill (Alpaca
+  unreachable, or unfilled after the 8-second wait) no longer stamps the month:
+  it retries on later passes under the existing 3-pass budget, then stamps and
+  raises an `ops.alert` naming the orders that never filled. Risk, cash and
+  limit rejections are still the month's answer.
+- A mirrored order that times out at Alpaca is cancelled and its final state
+  read: a fill that lands during the cancel (or a partial fill) is booked as a
+  fill instead of recorded as rejected, and an order whose state cannot be
+  established is rejected for good with an `ops.alert` rather than retried.
 - A core rebalance exit no longer gets a post-mortem, feeds a lesson to committees (existing core post-mortems are skipped too), or counts toward the realized daily/weekly loss limit; it is still scored in the outcome ledger.
 - `get_news` ordered Finnhub's epoch dates and Alpaca's ISO dates as text,
   so Finnhub's headlines always ranked last and were the ones cut. Both are
